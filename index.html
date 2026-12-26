@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Smart Forest Rover — Modern Mission Control &amp; Data Portal</title>
+  <title>Smart Forest Rover — Mission Control &amp; Data Portal v4</title>
 
   <!-- Google Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -26,38 +26,60 @@
   <div class="bg-orb orb-1"></div>
   <div class="bg-orb orb-2"></div>
 
-  <!-- TOP MISSION HEADER -->
+  <!-- STICKY TOP MISSION HEADER -->
   <header class="glass topbar">
     <div class="brand">
-      <div class="brand-badge">3-NODE ESP32 &bull; V8.3.3 / V7.3.3 / V6.4.3</div>
-      <h1>Smart Forest Rover &mdash; Mission Control &amp; Data Portal</h1>
+      <div class="brand-badge">3-NODE ESP32 &bull; DIRECT UART STAR &bull; V8.3.3 / V7.3.3 / V6.4.3</div>
+      <h1>Smart Forest Rover &mdash; Mission Control</h1>
       <p id="portalSubtitle">Autonomous 3-Node ESP32 Forest Survey, Tree Census &amp; Wildfire Alerting System</p>
     </div>
+
     <nav class="primary-nav" aria-label="Main navigation">
       <a href="#overview">Overview</a>
-      <a href="#tracking">Live Tracking</a>
+      <a href="#tracking">GPS Map</a>
       <a href="#analytics">Analytics</a>
-      <a href="#architecture">Architecture</a>
+      <a href="#nodes">3-Node Monitor</a>
       <a href="#records">Records</a>
     </nav>
+
     <div class="header-actions">
       <span id="connBadge" class="pill offline"><span class="dot"></span>OFFLINE</span>
       <span id="fusionBadge" class="pill gold">9-DOF READY</span>
       <span id="pirBadge" class="pill neutral">PIR: CLEAR</span>
-      <button id="btnExhibition" class="btn ghost small" title="Hide controls for projector / judge view">Exhibition Mode</button>
+      <button id="btnTheme" class="btn ghost small" title="Switch Light / Dark theme">&#9728; Light</button>
+      <button id="btnExhibition" class="btn ghost small" title="Clean read-only view for judges">Exhibition Mode</button>
     </div>
   </header>
 
   <main class="container">
-    <div class="dashboard-intro">
+    <!-- HERO INTRO + LIVE SYSTEM STATUS STRIP -->
+    <section class="dashboard-intro">
       <div>
-        <span class="intro-kicker"><span class="live-indicator"></span> FIELD OPERATIONS / CONTROL CENTER</span>
+        <span class="intro-kicker"><span class="live-indicator" id="liveDot"></span> FIELD OPERATIONS / CONTROL CENTER</span>
         <h2>Forest intelligence, <span>at a glance.</span></h2>
-        <p>Monitor rover telemetry, survey routes, tree census and field safety from one workspace.</p>
+        <p>Live 3-node telemetry, surveyed area mapping, trunk analytics, and 1-click Excel &amp; Word reporting.</p>
       </div>
-      <div class="intro-meta"><span class="meta-label">FIRMWARE SUITE</span><strong> A 8.3.3 <i> / </i> B 7.3.3 <i> / </i> C 6.4.3</strong></div>
-    </div>
-    <!-- BLYNK CONNECTION & MISSION CONTROL BAR -->
+      <div class="status-strip glass">
+        <div class="st-item">
+          <span class="st-lbl">MODE</span>
+          <strong id="sysMode" class="mono">STANDBY</strong>
+        </div>
+        <div class="st-item">
+          <span class="st-lbl">API PING</span>
+          <strong id="sysLatency" class="mono">-- ms</strong>
+        </div>
+        <div class="st-item">
+          <span class="st-lbl">LAST SYNC</span>
+          <strong id="sysLastSync" class="mono">Never</strong>
+        </div>
+        <div class="st-item">
+          <span class="st-lbl">OP TIME</span>
+          <strong id="sysOpTime" class="mono">00:00</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- BLYNK CONNECTION & MISSION CONTROL DECK -->
     <section class="glass panel control-deck" id="controlDeck">
       <div class="deck-row">
         <div class="field">
@@ -87,52 +109,84 @@
       </div>
     </section>
 
-    <!-- 1-CLICK REPORT & EXPORT DOCK -->
-    <section class="glass panel export-dock">
-      <div class="dock-info">
-        <span class="dock-kicker">REPORTS &amp; EXPORTS</span>
-        <span class="dock-sub">Download live tracked data directly to Excel (.xlsx), real Word (.docx), or CSV</span>
+    <!-- SURVEY SESSION + 1-CLICK REPORT & EXPORT DOCK -->
+    <section class="glass panel export-dock" id="exportDock">
+      <div class="dock-left">
+        <span class="dock-kicker">SURVEY SESSION &amp; REPORTS</span>
+        <div class="survey-controls">
+          <select id="surveySelect" aria-label="Select survey session"></select>
+          <button id="btnNewSurvey" class="btn slate small">+ New Survey</button>
+          <button id="btnSimulate" class="btn gold-outline small">Simulate Live Patrol</button>
+          <button id="btnAddDemoRow" class="btn slate small">+ Test Tree</button>
+        </div>
       </div>
       <div class="dock-btns">
-        <button id="btnExportExcel" class="btn excel">Download Excel (.xlsx)</button>
-        <button id="btnExportDoc" class="btn word">Download Word Report (.docx)</button>
-        <button id="btnExportCsv" class="btn slate">CSV Backup</button>
-        <button id="btnAddDemoRow" class="btn gold-outline">+ Add Test Tree</button>
+        <button id="btnExportExcel" class="btn excel">Excel (.xlsx)</button>
+        <button id="btnExportDoc" class="btn word">Word (.docx)</button>
+        <button id="btnExportCsv" class="btn slate">CSV</button>
+        <button id="btnBackupJson" class="btn ghost small" title="Export full JSON backup">Backup JSON</button>
+        <button id="btnRestoreJson" class="btn ghost small" title="Restore JSON backup">Restore</button>
+        <input id="restoreFileInput" type="file" accept=".json,application/json" class="hidden" />
       </div>
     </section>
 
-    <!-- BENTO GRID: TELEMETRY KPIs + 360° ANIMATED SVG COMPASS -->
+    <!-- A. BENTO GRID: EXPANDABLE KPI CARDS + 360° ANIMATED SVG COMPASS -->
     <section class="bento-grid" id="overview">
       <div class="kpi-cluster">
-        <div class="glass kpi-card accent-emerald">
-          <span class="kpi-lbl">Total Trees (V0)</span>
+        <!-- KPI 1 -->
+        <div class="glass kpi-card accent-emerald expandable" tabindex="0" role="button" aria-expanded="false">
+          <div class="kpi-top"><span class="kpi-lbl">Total Trees (V0)</span><span class="exp-icon">&#9662;</span></div>
           <strong class="kpi-val mono" id="kTotal">0</strong>
           <span class="kpi-foot">Dual-IR Verified</span>
+          <div class="kpi-extra" id="kTotalExtra">Tap to view size tier breakdown</div>
         </div>
-        <div class="glass kpi-card accent-emerald">
-          <span class="kpi-lbl">Today's Trees (V1)</span>
+
+        <!-- KPI 2 -->
+        <div class="glass kpi-card accent-emerald expandable" tabindex="0" role="button" aria-expanded="false">
+          <div class="kpi-top"><span class="kpi-lbl">Today's Trees (V1)</span><span class="exp-icon">&#9662;</span></div>
           <strong class="kpi-val mono" id="kToday">0</strong>
           <span class="kpi-foot">Session Count</span>
+          <div class="kpi-extra" id="kTodayExtra">Active survey rate: 0 trees/hr</div>
         </div>
-        <div class="glass kpi-card accent-gold">
-          <span class="kpi-lbl">Last Trunk Diameter (V2)</span>
+
+        <!-- KPI 3 -->
+        <div class="glass kpi-card accent-gold expandable" tabindex="0" role="button" aria-expanded="false">
+          <div class="kpi-top"><span class="kpi-lbl">Trunk Diameter (V2)</span><span class="exp-icon">&#9662;</span></div>
           <strong class="kpi-val mono" id="kDiam">0.0 cm</strong>
           <span class="kpi-foot">7-Angle Servo Scan</span>
+          <div class="kpi-extra" id="kDiamExtra">Min: -- | Avg: -- | Max: --</div>
         </div>
-        <div class="glass kpi-card accent-cyan">
-          <span class="kpi-lbl">GPS Satellites (V8)</span>
+
+        <!-- KPI 4 -->
+        <div class="glass kpi-card accent-cyan expandable" tabindex="0" role="button" aria-expanded="false">
+          <div class="kpi-top"><span class="kpi-lbl">GPS Satellites (V8)</span><span class="exp-icon">&#9662;</span></div>
           <strong class="kpi-val mono" id="kSats">0</strong>
-          <span class="kpi-foot" id="kGpsQuality">HDOP Gated (&ge;4 Sats)</span>
+          <span class="kpi-foot" id="kGpsQuality">Fix: Waiting (&ge;4 Sats)</span>
+          <div class="kpi-extra" id="kSatsExtra">Est. accuracy: -- m</div>
         </div>
-        <div class="glass kpi-card span-2 accent-gold">
-          <span class="kpi-lbl">Nav / Fault Diagnostics (V9)</span>
+
+        <!-- KPI 5: Survey Coverage -->
+        <div class="glass kpi-card accent-emerald expandable" tabindex="0" role="button" aria-expanded="false">
+          <div class="kpi-top"><span class="kpi-lbl">Survey Coverage</span><span class="exp-icon">&#9662;</span></div>
+          <strong class="kpi-val mono" id="kCoverage">0%</strong>
+          <div class="mini-bar"><div class="mini-bar-fill" id="kCovFill" style="width:0%"></div></div>
+          <div class="kpi-extra" id="kCovExtra">0 / 16 grid cells surveyed</div>
+        </div>
+
+        <!-- KPI 6: Distance & Operating Time -->
+        <div class="glass kpi-card accent-cyan expandable" tabindex="0" role="button" aria-expanded="false">
+          <div class="kpi-top"><span class="kpi-lbl">Rover Distance</span><span class="exp-icon">&#9662;</span></div>
+          <strong class="kpi-val mono" id="kDistance">0.0 m</strong>
+          <span class="kpi-foot" id="kOpFoot">Op Time: 00:00</span>
+          <div class="kpi-extra" id="kDistExtra">GPS track points: 0 | Est. speed: 0.00 m/s</div>
+        </div>
+
+        <!-- KPI 7: Diagnostics -->
+        <div class="glass kpi-card span-2 accent-gold expandable" tabindex="0" role="button" aria-expanded="false">
+          <div class="kpi-top"><span class="kpi-lbl">Nav / Fault Diagnostics (V9) &amp; Route (V5)</span><span class="exp-icon">&#9662;</span></div>
           <strong class="kpi-val small mono" id="kDiag">WAITING FOR CONNECTION</strong>
-          <span class="kpi-foot" id="kLabStat">Core 0 Blynk Isolated &bull; Zero-TMO</span>
-        </div>
-        <div class="glass kpi-card span-2 accent-emerald">
-          <span class="kpi-lbl">Active Patrol Route (V5)</span>
-          <strong class="kpi-val small mono" id="kRoute">BOX WPs:4 Span:3m (3x3m)</strong>
-          <span class="kpi-foot" id="gpsCoordText">Coordinates: 21.412836, 73.948600</span>
+          <span class="kpi-foot" id="kRoute">Route: BOX 3x3m (4 WPs)</span>
+          <div class="kpi-extra" id="kDiagExtra">Safety: NORMAL | Core 0 Blynk Isolated &bull; Zero-TMO</div>
         </div>
       </div>
 
@@ -158,82 +212,207 @@
             <text x="22" y="105" text-anchor="middle" fill="#8fb3a1" font-size="12" font-weight="600">W</text>
             <g id="compassNeedle" style="transform-origin:100px 100px; transition:transform 0.45s cubic-bezier(.22,1,.36,1);">
               <polygon points="100,28 92,100 108,100" fill="#34d399" />
-              <polygon points="100,172 92,100 108,100" fill="#9c4221" opacity="0.85" />
+              <polygon points="100,172 92,100 108,100" fill="#c2410c" opacity="0.88" />
               <circle cx="100" cy="100" r="7" fill="#f3d999" stroke="#0d1612" stroke-width="2" />
             </g>
           </svg>
         </div>
         <div class="compass-readout mono" id="kHeading">0.0&deg;</div>
-        <div class="compass-sub">MPU6050 Gyro + QMC5883L Fusion</div>
+        <div class="compass-sub" id="gpsCoordText">21.412836, 73.948600</div>
       </div>
     </section>
 
-    <!-- SATELLITE & STREET GPS TRACKING MAP -->
+    <!-- B. ADVANCED GPS MAP WITH FILTERS, WAYPOINTS & COVERAGE OVERLAY -->
     <section class="glass panel" id="tracking">
       <div class="section-head">
         <div>
-          <h2>Live Satellite &amp; Street GPS Tracking Map</h2>
-          <p class="hint">Tap anywhere on the map to fill V27 coordinates. Toggle Satellite / Street view from the map layer button.</p>
+          <h2>Advanced GPS Map &mdash; Routes, Coverage &amp; Safety Layers</h2>
+          <p class="hint">Tap the map to fill V27 coordinates. Green cells = surveyed area; dashed area = unsurveyed patrol zone.</p>
         </div>
-        <div class="map-layer-btns">
-          <button id="btnSatMap" class="chip-btn active">Satellite View</button>
-          <button id="btnStreetMap" class="chip-btn">Street View</button>
-          <button id="btnCenterRover" class="chip-btn">Center Rover</button>
+        <div class="map-meta-badges">
+          <span id="mapGpsBadge" class="pill neutral">GPS: NO FIX</span>
+          <span id="mapAccBadge" class="pill gold">Est. Acc: &plusmn;-- m</span>
         </div>
       </div>
+
+      <!-- Map Layer Controls & Filters -->
+      <div class="map-toolbar">
+        <div class="map-layer-btns">
+          <button id="btnSatMap" class="chip-btn active">Satellite</button>
+          <button id="btnStreetMap" class="chip-btn">Street</button>
+          <button id="btnCenterRover" class="chip-btn">Center Rover</button>
+          <select id="boxSizeSelect" class="mini-select" title="Target Patrol Box Size">
+            <option value="12">Box: 12&times;12 m</option>
+            <option value="20" selected>Box: 20&times;20 m</option>
+            <option value="35">Box: 35&times;35 m</option>
+            <option value="60">Box: 60&times;60 m</option>
+          </select>
+        </div>
+        <div class="map-filter-btns">
+          <span class="filter-lbl">Layers:</span>
+          <button class="chip-btn active" id="fltTrees">Trees</button>
+          <button class="chip-btn active" id="fltRoute">Route</button>
+          <button class="chip-btn active" id="fltWaypoints">Waypoints</button>
+          <button class="chip-btn active" id="fltCoverage">Survey Grid</button>
+          <button class="chip-btn active" id="fltIncidents">Safety/PIR</button>
+          <button class="chip-btn active" id="fltAccuracy">Accuracy Ring</button>
+        </div>
+      </div>
+
       <div id="map"></div>
+
+      <!-- Map Legend -->
+      <div class="map-legend">
+        <span><i class="lg-dot" style="background:#10b981;"></i>Rover</span>
+        <span><i class="lg-dot" style="background:#34d399;border:1px solid #fff;"></i>Tree &lt;12cm</span>
+        <span><i class="lg-dot" style="background:#f59e0b;"></i>Tree 12&ndash;20cm</span>
+        <span><i class="lg-dot" style="background:#ea580c;"></i>Tree &gt;20cm</span>
+        <span><i class="lg-dot" style="background:#38bdf8;"></i>Route / Waypoints</span>
+        <span><i class="lg-dot" style="background:#ef4444;"></i>Safety / PIR Event</span>
+        <span><i class="lg-box"></i>Surveyed Area</span>
+      </div>
+
       <div class="route-bar" id="routeControls">
-        <input id="v27Input" type="text" placeholder="V27 GPS Input: 21.412836, 73.948600  |  HOME:21.412836,73.948600  |  SAVE_SURV" />
-        <button id="btnSendV27" class="btn emerald">Send to Rover (V27)</button>
+        <input id="v27Input" type="text" placeholder="V27 Input: 21.412836, 73.948600  |  HOME:21.412836,73.948600  |  SAVE_SURV" />
+        <button id="btnSendV27" class="btn emerald">Send Waypoint (V27)</button>
         <button id="btnSaveSurv" class="btn gold-outline">Save Surveyed</button>
         <button id="btnClearWps" class="btn rust">Clear WPs (V28)</button>
       </div>
     </section>
 
-    <!-- LIVE CHART.JS ANALYTICS -->
-    <section class="charts-grid" id="analytics">
-      <div class="glass panel">
-        <div class="section-head">
-          <h2>Trunk Diameter Distribution (cm)</h2>
-          <span class="muted" id="avgDiamBadge">Avg: 0.0 cm</span>
+    <!-- C. ADVANCED ANALYTICS (4 CHARTS + HISTORICAL COMPARISON) -->
+    <section class="glass panel" id="analytics">
+      <div class="section-head">
+        <div>
+          <h2>Advanced Forest Survey Analytics</h2>
+          <p class="hint">Filtered by active survey selection above. Automatically included in Excel &amp; Word exports.</p>
         </div>
-        <div class="chart-box"><canvas id="diamBarChart"></canvas></div>
+        <div class="analytics-summary-pills">
+          <span class="pill gold" id="avgDiamBadge">Avg Diameter: 0.0 cm</span>
+          <span class="pill online" id="anCovBadge">Coverage: 0%</span>
+          <span class="pill neutral" id="anDistBadge">Distance: 0.0 m</span>
+        </div>
       </div>
-      <div class="glass panel">
-        <div class="section-head">
-          <h2>Recent Tree Diameter Trend</h2>
-          <span class="muted">Latest 12 Verified Trees</span>
+
+      <div class="charts-grid">
+        <div class="chart-card">
+          <div class="chart-head"><h3>Trees Counted per Day</h3><span class="muted">Daily Census</span></div>
+          <div class="chart-box"><canvas id="dailyBarChart"></canvas></div>
         </div>
-        <div class="chart-box"><canvas id="diamLineChart"></canvas></div>
+        <div class="chart-card">
+          <div class="chart-head"><h3>Trunk Diameter Distribution</h3><span class="muted">Size Classes (cm)</span></div>
+          <div class="chart-box"><canvas id="diamBarChart"></canvas></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-head"><h3>Recent Trunk Diameter Trend</h3><span class="muted">Latest 12 Trees</span></div>
+          <div class="chart-box"><canvas id="diamLineChart"></canvas></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-head"><h3>Historical Survey Comparison</h3><span class="muted">Trees &amp; Avg Diameter</span></div>
+          <div class="chart-box"><canvas id="surveyCompChart"></canvas></div>
+        </div>
+      </div>
+
+      <!-- Historical Survey Comparison Table -->
+      <div class="sub-section">
+        <h3 class="sub-title">Survey-by-Survey Historical Summary</h3>
+        <div class="table-wrap compact">
+          <table>
+            <thead>
+              <tr>
+                <th>Survey Session</th>
+                <th>Date Started</th>
+                <th>Trees Counted</th>
+                <th>Avg Diameter</th>
+                <th>Distance (m)</th>
+                <th>Coverage (%)</th>
+                <th>Safety Events</th>
+              </tr>
+            </thead>
+            <tbody id="surveyCompBody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
-    <!-- INTERACTIVE 3-NODE ESP32 ARCHITECTURE EXPLORER -->
-    <section class="glass panel" id="architecture">
+    <!-- D. THREE-NODE LIVE MONITORING & DIRECT UART STAR DIAGNOSTICS -->
+    <section class="glass panel" id="nodes">
       <div class="section-head">
         <div>
-          <h2>Interactive 3-Node ESP32 UART Star Explorer</h2>
-          <p class="hint">Click any node card to inspect its firmware version, role, and exact GPIO pinout.</p>
+          <h2>Three-Node Live Monitoring &amp; Direct UART Star Diagnostics</h2>
+          <p class="hint">Live health, communication status, last-seen timestamps, firmware, sensor readiness, and per-node fault history.</p>
+        </div>
+        <span class="pill gold" id="uartBusBadge">UART STAR: 115200 BAUD &bull; CRC-16</span>
+      </div>
+
+      <!-- 3 Separate Live Node Status Cards -->
+      <div class="node-live-grid">
+        <!-- NODE A -->
+        <div class="node-live-card active" data-node="A" id="nodeCardA" role="button" tabindex="0">
+          <div class="nl-top">
+            <span class="node-tag">NODE A &bull; V8.3.3</span>
+            <span class="pill offline mini-pill" id="nAState">OFFLINE</span>
+          </div>
+          <h3>Central Hub &amp; Cloud Gateway</h3>
+          <div class="nl-meta">
+            <span>Link: <strong id="nALink">Blynk Core 0</strong></span>
+            <span>Last Seen: <strong class="mono" id="nASeen">--</strong></span>
+          </div>
+          <div class="sensor-pills" id="nASensors"></div>
+          <div class="nl-foot">
+            <span id="nAFaultCnt" class="fault-cnt">0 Faults</span>
+            <span class="inspect-link">Inspect Pinout &amp; Log &rarr;</span>
+          </div>
+        </div>
+
+        <!-- NODE B -->
+        <div class="node-live-card" data-node="B" id="nodeCardB" role="button" tabindex="0">
+          <div class="nl-top">
+            <span class="node-tag">NODE B &bull; V7.3.3</span>
+            <span class="pill offline mini-pill" id="nBState">OFFLINE</span>
+          </div>
+          <h3>Navigation, 9-DOF &amp; Flame Brain</h3>
+          <div class="nl-meta">
+            <span>Link: <strong id="nBLink">UART1 (A&harr;B)</strong></span>
+            <span>Last Seen: <strong class="mono" id="nBSeen">--</strong></span>
+          </div>
+          <div class="sensor-pills" id="nBSensors"></div>
+          <div class="nl-foot">
+            <span id="nBFaultCnt" class="fault-cnt">0 Faults</span>
+            <span class="inspect-link">Inspect Pinout &amp; Log &rarr;</span>
+          </div>
+        </div>
+
+        <!-- NODE C -->
+        <div class="node-live-card" data-node="C" id="nodeCardC" role="button" tabindex="0">
+          <div class="nl-top">
+            <span class="node-tag">NODE C &bull; V6.4.3</span>
+            <span class="pill offline mini-pill" id="nCState">OFFLINE</span>
+          </div>
+          <h3>Safety Authority &amp; 60 RPM Drive</h3>
+          <div class="nl-meta">
+            <span>Link: <strong id="nCLink">UART2 (A&harr;C)</strong></span>
+            <span>Last Seen: <strong class="mono" id="nCSeen">--</strong></span>
+          </div>
+          <div class="sensor-pills" id="nCSensors"></div>
+          <div class="nl-foot">
+            <span id="nCFaultCnt" class="fault-cnt">0 Faults</span>
+            <span class="inspect-link">Inspect Pinout &amp; Log &rarr;</span>
+          </div>
         </div>
       </div>
-      <div class="node-selector">
-        <button class="node-card active" data-node="A">
-          <span class="node-tag">NODE A &bull; V8.3.3</span>
-          <strong>Central Hub &amp; Cloud</strong>
-          <small>Dual-Core Blynk + Dual-IR + Servo + LCD</small>
-        </button>
-        <button class="node-card" data-node="B">
-          <span class="node-tag">NODE B &bull; V7.3.3</span>
-          <strong>Navigation &amp; Flame Brain</strong>
-          <small>50Hz 9-DOF Fusion + 20Hz Anti-Slip PID</small>
-        </button>
-        <button class="node-card" data-node="C">
-          <span class="node-tag">NODE C &bull; V6.4.3</span>
-          <strong>Safety &amp; 60 RPM Drive</strong>
-          <small>Median-3 US + 3-Stage Avoid + No-TMO</small>
-        </button>
+
+      <!-- Selected Node Deep Diagnostics & Per-Node Fault History -->
+      <div class="node-detail-grid">
+        <div id="nodeDetailBox" class="node-detail"></div>
+        <div class="node-detail">
+          <div class="chart-head">
+            <h3 id="nodeFaultTitle">Node A &mdash; Fault &amp; Event History</h3>
+            <span class="muted">Auto-attributed</span>
+          </div>
+          <div id="nodeFaultList" class="fault-list"></div>
+        </div>
       </div>
-      <div id="nodeDetailBox" class="node-detail"></div>
     </section>
 
     <!-- DATABASE LOGS TABS -->
@@ -248,11 +427,13 @@
       </div>
 
       <div id="tab-trees" class="tab-panel active">
+        <p class="hint" style="margin-bottom:8px;">Tip: Click any tree row to fly directly to that tree marker on the GPS map.</p>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>#</th>
+                <th>Survey</th>
                 <th>Timestamp</th>
                 <th>Tree No.</th>
                 <th>Diameter (cm)</th>
@@ -272,10 +453,11 @@
             <thead>
               <tr>
                 <th>Point #</th>
+                <th>Survey</th>
                 <th>Timestamp</th>
                 <th>Latitude</th>
                 <th>Longitude</th>
-                <th>Satellites</th>
+                <th>Sats</th>
                 <th>Heading</th>
                 <th>Mode</th>
               </tr>
@@ -291,6 +473,7 @@
             <thead>
               <tr>
                 <th>#</th>
+                <th>Node</th>
                 <th>Timestamp</th>
                 <th>Event Type</th>
                 <th>Details</th>
@@ -307,6 +490,14 @@
   <footer class="footer">
     <span id="portalFooter">Smart Forest Rover &bull; Autonomous 3-Node ESP32 System</span> &bull; Add <code>?public=1</code> for read-only Exhibition Mode
   </footer>
+
+  <!-- MOBILE STICKY BOTTOM QUICK-BAR -->
+  <nav class="mobile-dock" aria-label="Quick mobile actions">
+    <a href="#tracking" class="md-btn">Map</a>
+    <a href="#nodes" class="md-btn">Nodes</a>
+    <button id="mdSim" class="md-btn">Simulate</button>
+    <button id="mdExport" class="md-btn accent">Excel</button>
+  </nav>
 
   <script src="app.js"></script>
 </body>

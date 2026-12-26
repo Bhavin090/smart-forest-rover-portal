@@ -1,38 +1,86 @@
 // =========================================================================
-// SMART FOREST ROVER — MODERN MISSION CONTROL & DATA PORTAL (V8.3.3)
+// SMART FOREST ROVER — MODERN MISSION CONTROL & DATA PORTAL (v4)
+// Preserves V8.3.3 / V7.3.3 / V6.4.3 Blynk Compatibility + Real OOXML .docx
 // =========================================================================
 
-// =========================================================================
-// CUSTOMIZE YOUR EXHIBITION / REPORT INFO HERE (Replaces School & Guide)
-// =========================================================================
+// CUSTOMIZE YOUR EXHIBITION / REPORT INFO HERE (No school/guide names)
 const PROJECT_INFO = {
   title: "Smart Forest Rover — Survey & Tracking Report",
   subtitle: "Autonomous 3-Node ESP32 Forest Survey, Tree Census & Wildfire Alerting System",
-  organization: "Smart Forest Rover Project Team", // Replace with your custom info or leave blank ""
-  extraInfo: "Exhibition Demo • Node A V8.3.3 | Node B V7.3.3 | Node C V6.4.3"
+  organization: "Smart Forest Rover Project Team",
+  extraInfo: "Node A V8.3.3 | Node B V7.3.3 | Node C V6.4.3 (Direct UART Star)"
 };
 
-const STORAGE_KEY = "sfr_modern_portal_db_v2";
-const DEFAULT_CENTER = [21.412836, 73.948600]; // Default field test coordinates
+const STORAGE_KEY = "sfr_modern_portal_db_v4";
+const THEME_KEY = "sfr_portal_theme_v4";
+const DEFAULT_CENTER = [21.412836, 73.948600];
 
+// =========================================================================
+// DATABASE & SURVEY SESSION MANAGEMENT
+// =========================================================================
 let db = loadDB();
+let activeSurveyFilter = "ALL"; // "ALL" or survey id
 let pollTimer = null;
+let simTimer = null;
+let clockTimer = null;
 let lastTreeCount = -1;
 let lastDiagText = "";
 let lastPirState = 0;
 let currentAutoState = 0;
+let lastSyncAt = null;
+let lastApiLatencyMs = null;
+let isRoverOnline = false;
+let isSimulating = false;
+let opSeconds = 0;
+let selectedNodeKey = "A";
+let boxSizeMeters = 20;
 let exhibitionMode = new URLSearchParams(window.location.search).get("public") === "1";
 
 const bypassState = { V30: 0, V31: 1, V32: 0, V33: 0, V34: 0 };
+const mapFilters = { trees: true, route: true, waypoints: true, coverage: true, incidents: true, accuracy: true };
+let liveTelemetry = { v0: 0, v1: 0, v2: 0, v4: 0, v5: "BOX 3x3m", v7: "", v8: 0, v9: "WAITING", v10: 214.5, v35: "NORMAL" };
+
+function todayISO() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function defaultDB() {
+  const sid = "S1";
+  return {
+    activeSurveyId: sid,
+    surveys: [{ id: sid, name: "Survey #1", startedAt: todayISO(), opSeconds: 0 }],
+    trees: [],
+    gpsTrack: [],
+    incidents: [],
+    waypoints: [],
+    home: { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] }
+  };
+}
 
 function loadDB() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("sfr_modern_portal_db_v2");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const base = defaultDB();
+      const merged = Object.assign(base, parsed);
+      if (!Array.isArray(merged.surveys) || !merged.surveys.length) merged.surveys = base.surveys;
+      if (!merged.activeSurveyId) merged.activeSurveyId = merged.surveys[0].id;
+      // Backfill surveyId on migrated v2 records
+      (merged.trees || []).forEach(t => { if (!t.surveyId) t.surveyId = merged.activeSurveyId; if (!t.date) t.date = todayISO(); });
+      (merged.gpsTrack || []).forEach(p => { if (!p.surveyId) p.surveyId = merged.activeSurveyId; });
+      (merged.incidents || []).forEach(e => {
+        if (!e.surveyId) e.surveyId = merged.activeSurveyId;
+        if (!e.node) e.node = inferIncidentNode(e.type, e.details);
+      });
+      if (!Array.isArray(merged.waypoints)) merged.waypoints = [];
+      if (!merged.home) merged.home = { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] };
+      return merged;
+    }
   } catch (e) {
     console.warn("Storage read failed:", e);
   }
-  return { trees: [], gpsTrack: [], incidents: [] };
+  return defaultDB();
 }
 
 function saveDB() {
@@ -41,28 +89,154 @@ function saveDB() {
   } catch (e) {
     console.warn("Storage write failed:", e);
   }
-  renderTables();
-  redrawMap();
-  updateCharts();
+  refreshAllViews();
+}
+
+function getActiveSurveyObj() {
+  return db.surveys.find(s => s.id === db.activeSurveyId) || db.surveys[0];
+}
+
+function filterBySurvey(arr) {
+  if (activeSurveyFilter === "ALL") return arr;
+  return arr.filter(item => item.surveyId === activeSurveyFilter);
+}
+
+function surveyNameById(id) {
+  const s = db.surveys.find(x => x.id === id);
+  return s ? s.name : (id || "Survey #1");
+}
+
+function populateSurveyDropdown() {
+  const sel = document.getElementById("surveySelect");
+  if (!sel) return;
+  const opts = [`<option value="ALL">All Surveys (${db.surveys.length})</option>`]
+    .concat(db.surveys.map(s => `<option value="${s.id}">${s.name} (${s.startedAt})${s.id === db.activeSurveyId ? " ★" : ""}</option>`));
+  sel.innerHTML = opts.join("");
+  sel.value = activeSurveyFilter;
 }
 
 // =========================================================================
-// EXHIBITION MODE (?public=1 or Header Toggle)
+// THEME SWITCHER (DARK / LIGHT) & EXHIBITION MODE
 // =========================================================================
+function applyTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  localStorage.setItem(THEME_KEY, theme);
+  const btn = document.getElementById("btnTheme");
+  if (btn) btn.innerHTML = theme === "light" ? "&#9790; Dark" : "&#9728; Light";
+  refreshChartColors();
+}
+
+document.getElementById("btnTheme").addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme") || "dark";
+  applyTheme(cur === "dark" ? "light" : "dark");
+});
+
 function applyExhibitionMode() {
-  const hideIds = ["controlDeck", "routeControls", "btnClearData", "btnAddDemoRow"];
+  const hideIds = ["controlDeck", "routeControls", "btnClearData", "btnAddDemoRow", "btnNewSurvey", "btnBackupJson", "btnRestoreJson"];
   hideIds.forEach(id => {
     const el = document.getElementById(id);
     if (el) el.classList.toggle("hidden", exhibitionMode);
   });
   const btn = document.getElementById("btnExhibition");
-  if (btn) btn.textContent = exhibitionMode ? "Exit Exhibition Mode" : "Exhibition Mode";
+  if (btn) btn.textContent = exhibitionMode ? "Exit Exhibition" : "Exhibition Mode";
 }
 document.getElementById("btnExhibition").addEventListener("click", () => {
   exhibitionMode = !exhibitionMode;
   applyExhibitionMode();
 });
-applyExhibitionMode();
+
+// Expandable KPI Cards
+document.querySelectorAll(".kpi-card.expandable").forEach(card => {
+  const toggle = () => {
+    const exp = card.classList.toggle("expanded");
+    card.setAttribute("aria-expanded", String(exp));
+  };
+  card.addEventListener("click", toggle);
+  card.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+});
+
+// =========================================================================
+// HAVERSINE DISTANCE, COVERAGE GRID & GPS ACCURACY ESTIMATES
+// =========================================================================
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = d => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function computeTrackDistance(trackArr) {
+  let dist = 0;
+  for (let i = 1; i < trackArr.length; i++) {
+    const a = trackArr[i - 1], b = trackArr[i];
+    if (typeof a.lat === "number" && typeof b.lat === "number") {
+      const step = haversineMeters(a.lat, a.lon, b.lat, b.lon);
+      if (step < 80) dist += step; // ignore wild GPS jumps
+    }
+  }
+  return dist;
+}
+
+function estimateGpsAccuracy(sats) {
+  const n = Number(sats || 0);
+  if (n >= 12) return { meters: 2.0, label: "HIGH PRECISION", cls: "online" };
+  if (n >= 8)  return { meters: 3.5, label: "3D LOCK (GOOD)", cls: "online" };
+  if (n >= 4)  return { meters: 6.0, label: "3D LOCK (WEAK)", cls: "gold" };
+  return { meters: 15.0, label: "NO FIX (<4 SATS)", cls: "offline" };
+}
+
+function computeCoverageGrid(trackArr, home, sizeM) {
+  const cellsPerSide = 6; // 6x6 = 36 crisp grid cells
+  const cellM = sizeM / cellsPerSide;
+  const latPerM = 1 / 111111;
+  const lonPerM = 1 / (111111 * Math.cos((home.lat * Math.PI) / 180));
+  const halfM = sizeM / 2;
+  const startLat = home.lat - halfM * latPerM;
+  const startLon = home.lon - halfM * lonPerM;
+
+  const visited = new Set();
+  trackArr.forEach(p => {
+    if (typeof p.lat !== "number" || typeof p.lon !== "number") return;
+    const dy = (p.lat - startLat) / latPerM;
+    const dx = (p.lon - startLon) / lonPerM;
+    const r = Math.floor(dy / cellM);
+    const c = Math.floor(dx / cellM);
+    if (r >= 0 && r < cellsPerSide && c >= 0 && c < cellsPerSide) {
+      visited.add(`${r},${c}`);
+    }
+  });
+
+  const cells = [];
+  for (let r = 0; r < cellsPerSide; r++) {
+    for (let c = 0; c < cellsPerSide; c++) {
+      const sLat = startLat + r * cellM * latPerM;
+      const nLat = sLat + cellM * latPerM;
+      const wLon = startLon + c * cellM * lonPerM;
+      const eLon = wLon + cellM * lonPerM;
+      cells.push({
+        bounds: [[sLat, wLon], [nLat, eLon]],
+        surveyed: visited.has(`${r},${c}`)
+      });
+    }
+  }
+  const total = cellsPerSide * cellsPerSide;
+  const pct = Math.round((visited.size / total) * 100);
+  return {
+    cells,
+    visitedCount: visited.size,
+    totalCount: total,
+    pct,
+    outerBounds: [[startLat, startLon], [startLat + sizeM * latPerM, startLon + sizeM * lonPerM]]
+  };
+}
+
+function formatOpTime(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
 
 // =========================================================================
 // 360° ANIMATED SVG COMPASS
@@ -80,7 +254,7 @@ function setCompass(deg) {
 }
 
 // =========================================================================
-// LEAFLET SATELLITE & STREET GPS MAP
+// B. ADVANCED LEAFLET SATELLITE & STREET GPS MAP
 // =========================================================================
 const satLayer = L.tileLayer(
   "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
@@ -91,18 +265,22 @@ const streetLayer = L.tileLayer(
   { maxZoom: 20, attribution: "&copy; OpenStreetMap" }
 );
 
-const map = L.map("map", { center: DEFAULT_CENTER, zoom: 18, layers: [satLayer] });
+const map = L.map("map", { center: DEFAULT_CENTER, zoom: 19, layers: [satLayer] });
+
+const coverageLayer = L.layerGroup().addTo(map);
+const routeLayer = L.layerGroup().addTo(map);
+const waypointLayer = L.layerGroup().addTo(map);
+const treeLayer = L.layerGroup().addTo(map);
+const incidentLayer = L.layerGroup().addTo(map);
+const accuracyLayer = L.layerGroup().addTo(map);
 
 const roverMarker = L.circleMarker(DEFAULT_CENTER, {
   radius: 9,
   color: "#ffffff",
   weight: 2.5,
   fillColor: "#10b981",
-  fillOpacity: 0.95
+  fillOpacity: 0.96
 }).addTo(map).bindPopup("<strong>Smart Forest Rover</strong><br>Live Position");
-
-const trackLine = L.polyline([], { color: "#38bdf8", weight: 3.5, opacity: 0.9 }).addTo(map);
-const treeLayer = L.layerGroup().addTo(map);
 
 map.on("click", (e) => {
   const coord = `${e.latlng.lat.toFixed(6)}, ${e.latlng.lng.toFixed(6)}`;
@@ -125,179 +303,484 @@ document.getElementById("btnStreetMap").addEventListener("click", () => {
 });
 
 document.getElementById("btnCenterRover").addEventListener("click", () => {
-  map.setView(roverMarker.getLatLng(), 18);
+  map.setView(roverMarker.getLatLng(), 19);
+});
+
+document.getElementById("boxSizeSelect").addEventListener("change", (e) => {
+  boxSizeMeters = Number(e.target.value) || 20;
+  refreshAllViews();
+});
+
+// Layer filter chips
+const filterMap = [
+  ["fltTrees", "trees", treeLayer],
+  ["fltRoute", "route", routeLayer],
+  ["fltWaypoints", "waypoints", waypointLayer],
+  ["fltCoverage", "coverage", coverageLayer],
+  ["fltIncidents", "incidents", incidentLayer],
+  ["fltAccuracy", "accuracy", accuracyLayer]
+];
+filterMap.forEach(([btnId, key, layer]) => {
+  document.getElementById(btnId).addEventListener("click", (e) => {
+    mapFilters[key] = !mapFilters[key];
+    e.currentTarget.classList.toggle("active", mapFilters[key]);
+    if (mapFilters[key]) map.addLayer(layer);
+    else map.removeLayer(layer);
+  });
 });
 
 function redrawMap() {
-  const pts = db.gpsTrack
-    .filter(p => typeof p.lat === "number" && typeof p.lon === "number")
-    .map(p => [p.lat, p.lon]);
-  trackLine.setLatLngs(pts);
+  const trees = filterBySurvey(db.trees);
+  const track = filterBySurvey(db.gpsTrack);
+  const incidents = filterBySurvey(db.incidents);
 
-  treeLayer.clearLayers();
-  db.trees.forEach(t => {
-    if (typeof t.lat === "number" && typeof t.lon === "number") {
-      L.circleMarker([t.lat, t.lon], {
-        radius: 6.5,
-        color: "#f3d999",
-        weight: 2,
-        fillColor: "#d97706",
-        fillOpacity: 0.95
-      })
-        .addTo(treeLayer)
-        .bindPopup(`<strong>Tree #${t.treeNo}</strong><br>Diameter: <b>${t.diameterCm} cm</b><br>${t.timestamp}`);
-    }
+  // 1. Surveyed vs Unsurveyed Coverage Grid
+  coverageLayer.clearLayers();
+  const cov = computeCoverageGrid(track, db.home || { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] }, boxSizeMeters);
+  L.rectangle(cov.outerBounds, {
+    color: "#d6b66f",
+    weight: 1.8,
+    dashArray: "6 5",
+    fill: false
+  }).addTo(coverageLayer);
+
+  cov.cells.forEach(cell => {
+    L.rectangle(cell.bounds, {
+      color: cell.surveyed ? "#10b981" : "rgba(148,163,184,0.35)",
+      weight: 0.7,
+      fillColor: cell.surveyed ? "#10b981" : "#64748b",
+      fillOpacity: cell.surveyed ? 0.28 : 0.06
+    }).addTo(coverageLayer);
   });
+
+  // 2. Rover Route History Polyline
+  routeLayer.clearLayers();
+  const pts = track.filter(p => typeof p.lat === "number" && typeof p.lon === "number").map(p => [p.lat, p.lon]);
+  if (pts.length > 1) {
+    L.polyline(pts, { color: "#38bdf8", weight: 3.5, opacity: 0.92 }).addTo(routeLayer);
+  }
+
+  // 3. Home & Waypoint Pins
+  waypointLayer.clearLayers();
+  if (db.home) {
+    L.circleMarker([db.home.lat, db.home.lon], {
+      radius: 7,
+      color: "#f3d999",
+      weight: 2,
+      fillColor: "#133a2a",
+      fillOpacity: 1
+    }).addTo(waypointLayer).bindPopup(`<strong>Home Origin</strong><br>${db.home.lat.toFixed(6)}, ${db.home.lon.toFixed(6)}`);
+  }
+  db.waypoints.forEach((wp, i) => {
+    L.circleMarker([wp.lat, wp.lon], {
+      radius: 6,
+      color: "#ffffff",
+      weight: 1.8,
+      fillColor: "#0284c7",
+      fillOpacity: 0.95
+    }).addTo(waypointLayer).bindPopup(`<strong>Waypoint #${i + 1}</strong><br>${wp.lat.toFixed(6)}, ${wp.lon.toFixed(6)}`);
+  });
+
+  // 4. Color-Coded & Sized Individual Tree Markers
+  treeLayer.clearLayers();
+  trees.forEach(t => {
+    if (typeof t.lat !== "number" || typeof t.lon !== "number") return;
+    const d = Number(t.diameterCm || 0);
+    const fill = d < 12 ? "#34d399" : (d <= 20 ? "#f59e0b" : "#ea580c");
+    const rad = d < 12 ? 5.8 : (d <= 20 ? 7.2 : 8.6);
+    L.circleMarker([t.lat, t.lon], {
+      radius: rad,
+      color: "#ffffff",
+      weight: 1.6,
+      fillColor: fill,
+      fillOpacity: 0.94
+    })
+      .addTo(treeLayer)
+      .bindPopup(
+        `<strong>Tree #${t.treeNo}</strong> (${surveyNameById(t.surveyId)})<br>` +
+        `Trunk Diameter: <b>${t.diameterCm} cm</b><br>` +
+        `Coords: ${t.lat}, ${t.lon}<br><small>${t.timestamp}</small>`
+      );
+  });
+
+  // 5. Safety & PIR Incident Markers on Map
+  incidentLayer.clearLayers();
+  incidents.forEach(e => {
+    if (typeof e.lat !== "number" || typeof e.lon !== "number") return;
+    const isPir = (e.type || "").includes("PIR");
+    L.circleMarker([e.lat, e.lon], {
+      radius: 8,
+      color: "#ffffff",
+      weight: 2,
+      fillColor: isPir ? "#f59e0b" : "#ef4444",
+      fillOpacity: 0.95
+    })
+      .addTo(incidentLayer)
+      .bindPopup(`<strong>${e.type}</strong> (${e.node || "Rover"})<br>${e.details}<br><small>${e.timestamp}</small>`);
+  });
+
+  // 6. GPS Estimated Accuracy Ring
+  accuracyLayer.clearLayers();
+  const acc = estimateGpsAccuracy(liveTelemetry.v8);
+  const pos = roverMarker.getLatLng();
+  L.circle(pos, {
+    radius: acc.meters,
+    color: "#38bdf8",
+    weight: 1.2,
+    dashArray: "4 4",
+    fillColor: "#38bdf8",
+    fillOpacity: 0.1
+  }).addTo(accuracyLayer);
+
+  const gBadge = document.getElementById("mapGpsBadge");
+  gBadge.textContent = `GPS: ${acc.label} (${liveTelemetry.v8} Sats)`;
+  gBadge.className = "pill " + acc.cls;
+  document.getElementById("mapAccBadge").textContent = `Est. Acc: \u00B1${acc.meters.toFixed(1)} m`;
+
+  return cov;
 }
 
 // =========================================================================
-// CHART.JS LIVE ANALYTICS
+// C. ADVANCED ANALYTICS (4 CHART.JS GRAPHS + HISTORICAL COMPARISON)
 // =========================================================================
-let barChart = null;
-let lineChart = null;
+let dailyChart = null, diamBarChart = null, diamLineChart = null, surveyCompChart = null;
+
+function getChartPalette() {
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  return {
+    tick: isLight ? "#365446" : "#93b0a0",
+    grid: isLight ? "rgba(19, 58, 42, 0.10)" : "rgba(147, 179, 163, 0.14)",
+    legend: isLight ? "#13251c" : "#d9ebe1"
+  };
+}
 
 function initCharts() {
   if (typeof Chart === "undefined") return;
-  const gridColor = "rgba(147, 179, 163, 0.14)";
-  const tickColor = "#93b3a3";
+  const pal = getChartPalette();
+  const baseScales = {
+    x: { ticks: { color: pal.tick }, grid: { display: false } },
+    y: { beginAtZero: true, ticks: { color: pal.tick }, grid: { color: pal.grid } }
+  };
 
-  barChart = new Chart(document.getElementById("diamBarChart"), {
+  dailyChart = new Chart(document.getElementById("dailyBarChart"), {
+    type: "bar",
+    data: { labels: [], datasets: [{ label: "Trees / Day", data: [], backgroundColor: "#10b981", borderRadius: 6 }] },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: baseScales }
+  });
+
+  diamBarChart = new Chart(document.getElementById("diamBarChart"), {
     type: "bar",
     data: {
       labels: ["<10 cm", "10-15 cm", "15-20 cm", "20-25 cm", ">25 cm"],
-      datasets: [{
-        label: "Trees",
-        data: [0, 0, 0, 0, 0],
-        backgroundColor: ["#059669", "#10b981", "#d4af5a", "#d97706", "#c2410c"],
-        borderRadius: 6
-      }]
+      datasets: [{ label: "Trees", data: [0, 0, 0, 0, 0], backgroundColor: ["#059669", "#10b981", "#d6b66f", "#d97706", "#c2410c"], borderRadius: 6 }]
     },
-    options: {
-      responsive: true,
-      maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { ticks: { color: tickColor }, grid: { display: false } },
-        y: { beginAtZero: true, ticks: { stepSize: 1, color: tickColor }, grid: { color: gridColor } }
-      }
-    }
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: baseScales }
   });
 
-  lineChart = new Chart(document.getElementById("diamLineChart"), {
+  diamLineChart = new Chart(document.getElementById("diamLineChart"), {
     type: "line",
     data: {
       labels: [],
       datasets: [{
-        label: "Diameter (cm)",
-        data: [],
-        borderColor: "#34d399",
-        backgroundColor: "rgba(16, 185, 129, 0.18)",
-        fill: true,
-        tension: 0.35,
-        pointRadius: 4,
-        pointBackgroundColor: "#f3d999"
+        label: "Diameter (cm)", data: [], borderColor: "#38d69b", backgroundColor: "rgba(56,214,155,0.18)",
+        fill: true, tension: 0.35, pointRadius: 4, pointBackgroundColor: "#d6b66f"
       }]
+    },
+    options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: baseScales }
+  });
+
+  surveyCompChart = new Chart(document.getElementById("surveyCompChart"), {
+    type: "bar",
+    data: {
+      labels: [],
+      datasets: [
+        { label: "Trees Counted", data: [], backgroundColor: "#10b981", borderRadius: 5 },
+        { label: "Avg Diameter (cm)", data: [], backgroundColor: "#d6b66f", borderRadius: 5 }
+      ]
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { ticks: { color: tickColor }, grid: { display: false } },
-        y: { beginAtZero: true, ticks: { color: tickColor }, grid: { color: gridColor } }
-      }
+      plugins: { legend: { labels: { color: pal.legend, boxWidth: 12 } } },
+      scales: baseScales
     }
   });
 }
 
-function updateCharts() {
-  const avg = db.trees.length
-    ? (db.trees.reduce((s, t) => s + Number(t.diameterCm || 0), 0) / db.trees.length).toFixed(1)
-    : "0.0";
-  document.getElementById("avgDiamBadge").textContent = `Avg: ${avg} cm`;
-
-  if (!barChart || !lineChart) return;
-
-  const buckets = [0, 0, 0, 0, 0];
-  db.trees.forEach(t => {
-    const d = Number(t.diameterCm || 0);
-    if (d < 10) buckets[0]++;
-    else if (d < 15) buckets[1]++;
-    else if (d < 20) buckets[2]++;
-    else if (d < 25) buckets[3]++;
-    else buckets[4]++;
+function refreshChartColors() {
+  const pal = getChartPalette();
+  [dailyChart, diamBarChart, diamLineChart, surveyCompChart].forEach(ch => {
+    if (!ch) return;
+    ch.options.scales.x.ticks.color = pal.tick;
+    ch.options.scales.y.ticks.color = pal.tick;
+    ch.options.scales.y.grid.color = pal.grid;
+    if (ch.options.plugins.legend && ch.options.plugins.legend.labels) {
+      ch.options.plugins.legend.labels.color = pal.legend;
+    }
+    ch.update();
   });
-  barChart.data.datasets[0].data = buckets;
-  barChart.update();
+}
 
-  const recent = db.trees.slice(0, 12).reverse();
-  lineChart.data.labels = recent.map(t => `#${t.treeNo}`);
-  lineChart.data.datasets[0].data = recent.map(t => Number(t.diameterCm || 0));
-  lineChart.update();
+function getSurveySummaries() {
+  return db.surveys.map(s => {
+    const tList = db.trees.filter(t => t.surveyId === s.id);
+    const gList = db.gpsTrack.filter(p => p.surveyId === s.id);
+    const iList = db.incidents.filter(e => e.surveyId === s.id);
+    const avg = tList.length ? Number((tList.reduce((sum, t) => sum + Number(t.diameterCm || 0), 0) / tList.length).toFixed(1)) : 0;
+    const dist = Number(computeTrackDistance(gList).toFixed(1));
+    const cov = computeCoverageGrid(gList, db.home || { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] }, boxSizeMeters);
+    return { id: s.id, name: s.name, startedAt: s.startedAt, trees: tList.length, avgDiam: avg, dist, covPct: cov.pct, incidents: iList.length };
+  });
+}
+
+function updateAnalyticsAndKpis(cov) {
+  const trees = filterBySurvey(db.trees);
+  const track = filterBySurvey(db.gpsTrack);
+  const diams = trees.map(t => Number(t.diameterCm || 0)).filter(n => !isNaN(n));
+  const avg = diams.length ? (diams.reduce((a, b) => a + b, 0) / diams.length) : 0;
+  const minD = diams.length ? Math.min(...diams) : 0;
+  const maxD = diams.length ? Math.max(...diams) : 0;
+  const distM = computeTrackDistance(track);
+
+  // Update KPI Cards & Expandable Drawers
+  const sap = diams.filter(d => d < 12).length;
+  const med = diams.filter(d => d >= 12 && d <= 20).length;
+  const mat = diams.filter(d => d > 20).length;
+  document.getElementById("kTotalExtra").textContent = `Small (<12cm): ${sap}  |  Medium (12-20cm): ${med}  |  Mature (>20cm): ${mat}`;
+
+  const hrs = Math.max(opSeconds / 3600, 1 / 60);
+  const rate = trees.length ? Math.round(trees.length / hrs) : 0;
+  document.getElementById("kTodayExtra").textContent = `Active: ${getActiveSurveyObj().name}  |  Est. rate: ~${rate} trees/hr`;
+  document.getElementById("kDiamExtra").textContent = diams.length
+    ? `Min: ${minD.toFixed(1)} cm  |  Avg: ${avg.toFixed(1)} cm  |  Max: ${maxD.toFixed(1)} cm`
+    : "Min: -- | Avg: -- | Max: --";
+
+  const acc = estimateGpsAccuracy(liveTelemetry.v8);
+  document.getElementById("kGpsQuality").textContent = `Fix: ${acc.label}`;
+  document.getElementById("kSatsExtra").textContent = `Est. accuracy: \u00B1${acc.meters.toFixed(1)} m  |  Logged track pts: ${track.length}`;
+
+  document.getElementById("kCoverage").textContent = `${cov.pct}%`;
+  document.getElementById("kCovFill").style.width = `${cov.pct}%`;
+  document.getElementById("kCovExtra").textContent = `${cov.visitedCount} of ${cov.totalCount} cells covered (${boxSizeMeters}x${boxSizeMeters} m box)`;
+
+  document.getElementById("kDistance").textContent = `${distM.toFixed(1)} m`;
+  document.getElementById("kOpFoot").textContent = `Op Time: ${formatOpTime(opSeconds)}`;
+  const avgSpd = opSeconds > 0 ? (distM / opSeconds) : 0;
+  document.getElementById("kDistExtra").textContent = `Track pts: ${track.length}  |  Avg speed: ${avgSpd.toFixed(2)} m/s`;
+
+  // Analytics Badges
+  document.getElementById("avgDiamBadge").textContent = `Avg Diameter: ${avg.toFixed(1)} cm`;
+  document.getElementById("anCovBadge").textContent = `Coverage: ${cov.pct}%`;
+  document.getElementById("anDistBadge").textContent = `Distance: ${distM.toFixed(1)} m`;
+
+  // Chart 1: Trees per Day
+  if (dailyChart) {
+    const byDay = {};
+    trees.forEach(t => {
+      const day = t.date || todayISO();
+      byDay[day] = (byDay[day] || 0) + 1;
+    });
+    const days = Object.keys(byDay).sort();
+    dailyChart.data.labels = days.length ? days : [todayISO()];
+    dailyChart.data.datasets[0].data = days.length ? days.map(d => byDay[d]) : [0];
+    dailyChart.update();
+  }
+
+  // Chart 2: Trunk Diameter Distribution
+  if (diamBarChart) {
+    const buckets = [0, 0, 0, 0, 0];
+    diams.forEach(d => {
+      if (d < 10) buckets[0]++;
+      else if (d < 15) buckets[1]++;
+      else if (d < 20) buckets[2]++;
+      else if (d < 25) buckets[3]++;
+      else buckets[4]++;
+    });
+    diamBarChart.data.datasets[0].data = buckets;
+    diamBarChart.update();
+  }
+
+  // Chart 3: Recent Trend
+  if (diamLineChart) {
+    const recent = trees.slice(0, 12).reverse();
+    diamLineChart.data.labels = recent.map(t => `#${t.treeNo}`);
+    diamLineChart.data.datasets[0].data = recent.map(t => Number(t.diameterCm || 0));
+    diamLineChart.update();
+  }
+
+  // Chart 4 + Table: Historical Survey Comparison
+  const summaries = getSurveySummaries();
+  if (surveyCompChart) {
+    surveyCompChart.data.labels = summaries.map(s => s.name);
+    surveyCompChart.data.datasets[0].data = summaries.map(s => s.trees);
+    surveyCompChart.data.datasets[1].data = summaries.map(s => s.avgDiam);
+    surveyCompChart.update();
+  }
+
+  document.getElementById("surveyCompBody").innerHTML = summaries.map(s => `
+    <tr>
+      <td><strong>${s.name}</strong>${s.id === db.activeSurveyId ? " (Active)" : ""}</td>
+      <td class="mono">${s.startedAt}</td>
+      <td>${s.trees}</td>
+      <td>${s.avgDiam.toFixed(1)} cm</td>
+      <td>${s.dist.toFixed(1)} m</td>
+      <td>${s.covPct}%</td>
+      <td>${s.incidents}</td>
+    </tr>`).join("");
 }
 
 // =========================================================================
-// INTERACTIVE 3-NODE ESP32 ARCHITECTURE EXPLORER
+// D. THREE-NODE LIVE MONITORING & DIRECT UART STAR DIAGNOSTICS
 // =========================================================================
-const NODE_INFO = {
+function inferIncidentNode(type, details) {
+  const txt = `${type || ""} ${details || ""}`.toUpperCase();
+  if (txt.includes("FIRE") || txt.includes("IMU") || txt.includes("TILT") || txt.includes("COMP") || txt.includes("FENCE") || txt.includes("GPS")) return "Node B";
+  if (txt.includes("OBS") || txt.includes("CLF") || txt.includes("US-1") || txt.includes("ESTP") || txt.includes("TMO") || txt.includes("MOTOR")) return "Node C";
+  return "Node A";
+}
+
+const NODE_SPEC = {
   A: {
-    title: "Node A (V8.3.3) — Dual-Core Central Hub, Tree Counter & Cloud Gateway",
-    summary: "Core 0 runs Wi-Fi & Blynk exclusively (blynkTask) with change-only delta sync to prevent TMO stalls. Core 1 bridges UART1/UART2, counts trees via Dual-IR, sweeps the 7-angle servo trunk scanner, and drives the 16x4 I2C LCD.",
+    title: "Node A (V8.3.3) — Dual-Core Central Hub & Cloud Gateway",
+    uart: "UART1 (GPIO 25/26 ↔ Node B) & UART2 (GPIO 32/33 ↔ Node C) • 115200 baud • 32-Byte Frame (0xAA 0x55 + CRC-16/CCITT-FALSE)",
+    summary: "Core 0 isolates Wi-Fi & Blynk delta sync (Zero-TMO). Core 1 bridges UART1/UART2 packets, counts forward trees via Dual-IR, sweeps the 7-angle servo trunk scanner, and refreshes the 16x4 I2C LCD.",
     pins: [
-      ["GPIO 25 / 26", "UART1 TX/RX to Node B (115200 baud)"],
-      ["GPIO 32 / 33", "UART2 TX/RX to Node C (115200 baud)"],
-      ["GPIO 16 / 17", "Dual-IR Tree Sensors (IR1 -> IR2 forward)"],
+      ["GPIO 25 / 26", "UART1 TX/RX ↔ Node B (115200 baud)"],
+      ["GPIO 32 / 33", "UART2 TX/RX ↔ Node C (115200 baud)"],
+      ["GPIO 16 / 17", "Dual-IR Tree Sensors (IR1 → IR2 directional)"],
       ["GPIO 4", "SG90/MG90S Servo (45°–135°, 7-angle scan)"],
       ["GPIO 18 / 27", "Trunk HC-SR04 TRIG / ECHO (1k/2k divider)"],
-      ["GPIO 19 & 23", "PIR Motion Sensor & Offline AUTO/RESET Button"],
+      ["GPIO 19 & 23", "PIR Wildlife Motion & Offline AUTO/RESET Button"],
       ["GPIO 21 / 22", "16x4 I2C LCD (0x27) with bus recovery"]
     ]
   },
   B: {
     title: "Node B (V7.3.3) — 50 Hz 9-DOF Sensor Fusion, Anti-Slip PID & Flame Brain",
-    summary: "Fuses MPU6050 Gyro/Accel + QMC5883L Compass at 50 Hz with >30% magnetic disturbance rejection ([GYRO] mode), runs a 20 Hz PID heading-hold loop (Kp=1.85, Ki=0.45, Kd=0.30) to fight tyre slip, and monitors 3x digital flame sensors.",
+    uart: "UART1 (GPIO 25 TX / 26 RX ↔ Node A) • 115200 baud • CRC-16 Verified (MOVE / FIRE / GPS_POS / NAV_STAT)",
+    summary: "Fuses MPU6050 Gyro/Accel + QMC5883L Compass at 50 Hz with >30% magnetic EMI guard ([GYRO]), runs 20 Hz Anti-Slip PID heading-hold (Kp=1.85, Ki=0.45, Kd=0.30), and monitors 3x digital flame sensors.",
     pins: [
-      ["GPIO 25 / 26", "UART1 TX/RX to Node A (MOVE/FIRE/GPS/NAV)"],
+      ["GPIO 25 / 26", "UART1 TX/RX ↔ Node A (Direct UART Star)"],
       ["GPIO 16 / 17", "NEO-6M GPS Serial2 (9600 baud, HDOP <= 3.5)"],
       ["GPIO 21 / 22", "I2C Bus: MPU6050 (0x68/0x69) + QMC5883L (0x0D)"],
       ["GPIO 32 / 33 / 34", "3x Digital DO Flame Sensors (3.3V, 400ms latch)"],
-      ["NVS Flash", "Persists Home Origin, Marked WPs & Surveyed Route"]
+      ["NVS Flash", "Stores Home Origin, Marked WPs & Surveyed Route"]
     ]
   },
   C: {
-    title: "Node C (V6.4.3) — Safety Authority, 3-Stage Avoidance & 60 RPM Motor Control",
-    summary: "Core 0 pings 3x HC-SR04 ultrasonics with a rolling Median-3 filter. Core 1 runs 3-stage obstacle avoidance (Backoff -> Turn -> Clear Forward), 2-stage No-TMO timeout (1.0s soft-stop, 3.5s hard-latch), and steering-headroom mixing for 60 RPM RK-500TB motors.",
+    title: "Node C (V6.4.3) — Safety Authority, 3-Stage Avoidance & 60 RPM Drive",
+    uart: "UART1 (GPIO 21 TX / 39 VN RX + 10kΩ pull-up ↔ Node A) • 115200 baud • 2-Stage No-TMO (1.0s soft / 3.5s latch)",
+    summary: "Core 0 runs 3x HC-SR04 Median-3 filtering. Core 1 enforces 3-stage obstacle escape (Backoff → Turn → Clear Forward), cliff IR & NC E-Stop safety, and steering-headroom mixing for 60 RPM RK-500TB motors.",
     pins: [
-      ["GPIO 21 / 39 (VN)", "UART1 TX/RX to Node A (10k pull-up on GPIO 39)"],
+      ["GPIO 21 / 39 (VN)", "UART1 TX/RX ↔ Node A (10kΩ pull-up on GPIO 39)"],
       ["GPIO 22, 25, 26", "Left 60 RPM Motor Pair (EN_L, IN1_L, IN2_L)"],
       ["GPIO 23, 27, 14", "Right 60 RPM Motor Pair (EN_R, IN1_R, IN2_R)"],
       ["GPIO 4/34, 16/35", "Front-Left & Front-Right HC-SR04 (1k/2k divider)"],
-      ["GPIO 17 / 36", "Rear HC-SR04 Obstacle & Recovery Protection"],
+      ["GPIO 17 / 36", "Rear HC-SR04 Reverse & Recovery Protection"],
       ["GPIO 32,33,18,19", "4x Corner Cliff IR Sensors (V31 Lab Bypass)"],
       ["GPIO 13", "NC Emergency Stop Loop (LOW = Safe, OPEN = Stop)"]
     ]
   }
 };
 
+function updateThreeNodeMonitor() {
+  const diag = String(liveTelemetry.v9 || "").toUpperCase();
+  const active = isRoverOnline || isSimulating;
+  const seenText = lastSyncAt ? lastSyncAt.toLocaleTimeString() : "--";
+
+  const faultsA = db.incidents.filter(e => (e.node || inferIncidentNode(e.type, e.details)) === "Node A");
+  const faultsB = db.incidents.filter(e => (e.node || inferIncidentNode(e.type, e.details)) === "Node B");
+  const faultsC = db.incidents.filter(e => (e.node || inferIncidentNode(e.type, e.details)) === "Node C");
+
+  // Node A Status
+  const stA = document.getElementById("nAState");
+  stA.textContent = isSimulating ? "SIMULATING" : (isRoverOnline ? "ONLINE" : "OFFLINE");
+  stA.className = "pill mini-pill " + (active ? "online" : "offline");
+  document.getElementById("nALink").textContent = isSimulating ? "Local Demo Loop" : (lastApiLatencyMs ? `Blynk (${lastApiLatencyMs} ms)` : "Blynk Core 0");
+  document.getElementById("nASeen").textContent = seenText;
+  document.getElementById("nASensors").innerHTML = [
+    `<span class="sp-pill ${active ? "" : "dim"}">Wi-Fi / Core 0</span>`,
+    `<span class="sp-pill ${active ? "" : "dim"}">Dual-IR (${liveTelemetry.v0})</span>`,
+    `<span class="sp-pill ${active ? "" : "dim"}">7-Angle Servo</span>`,
+    `<span class="sp-pill ${liveTelemetry.v4 === 1 ? "warn" : (active ? "" : "dim")}">PIR: ${liveTelemetry.v4 === 1 ? "MOTION" : "OK"}</span>`,
+    `<span class="sp-pill ${active ? "" : "dim"}">16x4 LCD</span>`
+  ].join("");
+
+  // Node B Status
+  const bFault = diag.includes("FIRE") || diag.includes("IMU") || diag.includes("TILT") || diag.includes("COMP");
+  const bWarn = diag.includes("[GYRO]") || diag.includes("WAITGPS") || (active && liveTelemetry.v8 < 4);
+  const stB = document.getElementById("nBState");
+  stB.textContent = !active ? "OFFLINE" : (bFault ? "FAULT" : (bWarn ? "DEGRADED" : "HEALTHY"));
+  stB.className = "pill mini-pill " + (!active ? "offline" : (bFault ? "offline" : (bWarn ? "alert" : "online")));
+  document.getElementById("nBLink").textContent = active ? "UART1 OK (115.2k)" : "UART1 Idle";
+  document.getElementById("nBSeen").textContent = seenText;
+  document.getElementById("nBSensors").innerHTML = [
+    `<span class="sp-pill ${!active ? "dim" : (liveTelemetry.v8 >= 4 ? "" : "warn")}">GPS: ${liveTelemetry.v8} Sats</span>`,
+    `<span class="sp-pill ${!active ? "dim" : (diag.includes("IMU") ? "bad" : "")}">MPU6050</span>`,
+    `<span class="sp-pill ${!active ? "dim" : (diag.includes("[GYRO]") ? "warn" : "")}">QMC5883L</span>`,
+    `<span class="sp-pill ${!active ? "dim" : (diag.includes("FIRE") ? "bad" : (bypassState.V33 ? "warn" : ""))}">Flame: ${diag.includes("FIRE") ? "ALERT" : (bypassState.V33 ? "BYP" : "SAFE")}</span>`
+  ].join("");
+
+  // Node C Status
+  const cFault = diag.includes("TMO") || diag.includes("ESTP") || diag.includes("CLF") || diag.includes("US-1") || diag.includes("OBS");
+  const cBypass = bypassState.V30 || bypassState.V31 || bypassState.V32 || bypassState.V34;
+  const stC = document.getElementById("nCState");
+  stC.textContent = !active ? "OFFLINE" : (cFault ? "LATCHED" : (cBypass ? "LAB BYPASS" : "HEALTHY"));
+  stC.className = "pill mini-pill " + (!active ? "offline" : (cFault ? "offline" : (cBypass ? "gold" : "online")));
+  document.getElementById("nCLink").textContent = !active ? "UART2 Idle" : (diag.includes("TMO") ? "UART2 TMO!" : "UART2 OK (CRC-16)");
+  document.getElementById("nCSeen").textContent = seenText;
+  document.getElementById("nCSensors").innerHTML = [
+    `<span class="sp-pill ${!active ? "dim" : (currentAutoState ? "" : "dim")}">60 RPM Drive</span>`,
+    `<span class="sp-pill ${!active ? "dim" : (diag.includes("US-1") || diag.includes("OBS") ? "bad" : (bypassState.V32 ? "warn" : ""))}">3x US Med-3</span>`,
+    `<span class="sp-pill ${!active ? "dim" : (diag.includes("CLF") ? "bad" : (bypassState.V31 ? "warn" : ""))}">Cliff IR: ${bypassState.V31 ? "BYP" : "ON"}</span>`,
+    `<span class="sp-pill ${!active ? "dim" : (diag.includes("ESTP") ? "bad" : "")}">NC E-Stop</span>`
+  ].join("");
+
+  // Fault Counts
+  const setFC = (id, cnt) => {
+    const el = document.getElementById(id);
+    el.textContent = `${cnt} Event${cnt === 1 ? "" : "s"}`;
+    el.classList.toggle("has-fault", cnt > 0);
+  };
+  setFC("nAFaultCnt", faultsA.length);
+  setFC("nBFaultCnt", faultsB.length);
+  setFC("nCFaultCnt", faultsC.length);
+
+  renderNodeDetail(selectedNodeKey);
+}
+
 function renderNodeDetail(key) {
-  const info = NODE_INFO[key];
+  selectedNodeKey = key;
+  const info = NODE_SPEC[key];
   document.getElementById("nodeDetailBox").innerHTML = `
-    <strong style="color:#f3d999;font-size:0.95rem;">${info.title}</strong>
-    <p style="font-size:0.84rem;color:#cfe4d8;margin-top:5px;">${info.summary}</p>
+    <strong style="color:var(--gold-soft);font-size:0.95rem;">${info.title}</strong>
+    <p style="font-size:0.78rem;color:var(--emerald);margin-top:4px;" class="mono">${info.uart}</p>
+    <p style="font-size:0.82rem;color:var(--text-soft);margin-top:6px;">${info.summary}</p>
     <div class="pin-grid">
       ${info.pins.map(([p, d]) => `<div class="pin-item"><code>${p}</code><br/>${d}</div>`).join("")}
     </div>
   `;
+
+  const nodeLabel = `Node ${key}`;
+  document.getElementById("nodeFaultTitle").textContent = `${nodeLabel} — Fault & Event History`;
+  const list = db.incidents.filter(e => (e.node || inferIncidentNode(e.type, e.details)) === nodeLabel);
+  document.getElementById("nodeFaultList").innerHTML = list.length
+    ? list.slice(0, 15).map(e => `
+        <div class="fault-row ${(e.type || "").includes("PIR") ? "pir" : ""}">
+          <strong>${e.type}</strong> &mdash; ${e.details}
+          <small>${e.timestamp}${e.lat ? ` • ${e.lat}, ${e.lon}` : ""}</small>
+        </div>`).join("")
+    : `<p class="muted" style="padding:8px 0;">No faults or events logged for ${nodeLabel}.</p>`;
 }
 
-document.querySelectorAll(".node-card").forEach(btn => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".node-card").forEach(b => b.classList.remove("active"));
-    btn.classList.add("active");
-    renderNodeDetail(btn.dataset.node);
-  });
+document.querySelectorAll(".node-live-card").forEach(card => {
+  const select = () => {
+    document.querySelectorAll(".node-live-card").forEach(c => c.classList.remove("active"));
+    card.classList.add("active");
+    renderNodeDetail(card.dataset.node);
+  };
+  card.addEventListener("click", select);
+  card.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } });
 });
-renderNodeDetail("A");
 
 // =========================================================================
 // BLYNK CLOUD REST API POLLING & COMMANDS
@@ -309,13 +792,7 @@ function getBlynkConfig() {
 }
 
 function updateBypassChips() {
-  const labels = {
-    V30: "V30 Force Manual",
-    V31: "V31 Cliff Bypass",
-    V32: "V32 US Bypass",
-    V33: "V33 Flame Bypass",
-    V34: "V34 E-Stop Bypass"
-  };
+  const labels = { V30: "V30 Force Manual", V31: "V31 Cliff Bypass", V32: "V32 US Bypass", V33: "V33 Flame Bypass", V34: "V34 E-Stop Bypass" };
   Object.keys(labels).forEach(pin => {
     const el = document.getElementById("byp" + pin);
     if (!el) return;
@@ -328,6 +805,7 @@ function updateBypassChips() {
 async function pollBlynk() {
   const { token, base } = getBlynkConfig();
   if (!token) return;
+  const t0 = performance.now();
 
   try {
     const [onlineRes, pinsRes] = await Promise.all([
@@ -336,12 +814,15 @@ async function pollBlynk() {
     ]);
     if (!pinsRes.ok) throw new Error("HTTP " + pinsRes.status);
 
-    const isOnline = (await onlineRes.text()).trim() === "true";
+    lastApiLatencyMs = Math.round(performance.now() - t0);
+    lastSyncAt = new Date();
+    isRoverOnline = (await onlineRes.text()).trim() === "true";
     const d = await pinsRes.json();
 
     const badge = document.getElementById("connBadge");
-    badge.innerHTML = `<span class="dot"></span>${isOnline ? "ROVER ONLINE" : "ROVER OFFLINE"}`;
-    badge.className = "pill " + (isOnline ? "online" : "offline");
+    badge.innerHTML = `<span class="dot"></span>${isRoverOnline ? "ROVER ONLINE" : "ROVER OFFLINE"}`;
+    badge.className = "pill " + (isRoverOnline ? "online" : "offline");
+    document.getElementById("sysLatency").textContent = `${lastApiLatencyMs} ms`;
 
     const v0 = Number(d.V0 || 0);
     const v1 = Number(d.V1 || 0);
@@ -355,9 +836,8 @@ async function pollBlynk() {
     const v35 = String(d.V35 || "NORMAL SAFETY");
     currentAutoState = Number(d.V14 || 0);
 
-    ["V30", "V31", "V32", "V33", "V34"].forEach(p => {
-      if (d[p] !== undefined) bypassState[p] = Number(d[p]) ? 1 : 0;
-    });
+    liveTelemetry = { v0, v1, v2, v4, v5, v7, v8, v9, v10, v35 };
+    ["V30", "V31", "V32", "V33", "V34"].forEach(p => { if (d[p] !== undefined) bypassState[p] = Number(d[p]) ? 1 : 0; });
     updateBypassChips();
 
     document.getElementById("kTotal").textContent = v0;
@@ -365,9 +845,10 @@ async function pollBlynk() {
     document.getElementById("kDiam").textContent = `${v2.toFixed(1)} cm`;
     document.getElementById("kSats").textContent = v8;
     document.getElementById("kDiag").textContent = v9;
-    document.getElementById("kRoute").textContent = v5;
-    document.getElementById("kLabStat").textContent = `Safety: ${v35}`;
-    document.getElementById("gpsCoordText").textContent = `Coordinates: ${v7 || "Waiting for GPS fix..."}`;
+    document.getElementById("kRoute").textContent = `Route: ${v5}`;
+    document.getElementById("kDiagExtra").textContent = `Safety: ${v35} | Core 0 Blynk Isolated • Zero-TMO`;
+    document.getElementById("gpsCoordText").textContent = v7 || "Waiting for GPS fix...";
+    document.getElementById("sysMode").textContent = v9.includes("FAULT") || v9.includes("FIRE") ? "FAULT" : (currentAutoState ? "AUTO" : (bypassState.V30 ? "MANUAL" : "READY"));
     setCompass(v10);
 
     const fBadge = document.getElementById("fusionBadge");
@@ -387,38 +868,25 @@ async function pollBlynk() {
     let lat = null, lon = null;
     const parts = v7.split(",");
     if (parts.length === 2) {
-      const pLat = parseFloat(parts[0]);
-      const pLon = parseFloat(parts[1]);
+      const pLat = parseFloat(parts[0]), pLon = parseFloat(parts[1]);
       if (!isNaN(pLat) && !isNaN(pLon) && (Math.abs(pLat) > 0.001 || Math.abs(pLon) > 0.001)) {
-        lat = pLat;
-        lon = pLon;
+        lat = pLat; lon = pLon;
         roverMarker.setLatLng([lat, lon]);
         map.panTo([lat, lon]);
-
         const prev = db.gpsTrack[db.gpsTrack.length - 1];
         if (!prev || Math.abs(prev.lat - lat) > 0.00001 || Math.abs(prev.lon - lon) > 0.00001) {
-          db.gpsTrack.push({
-            timestamp: new Date().toLocaleString(),
-            lat,
-            lon,
-            sats: v8,
-            headingDeg: Number(v10.toFixed(1)),
-            status: v9
-          });
+          db.gpsTrack.push({ surveyId: db.activeSurveyId, timestamp: new Date().toLocaleString(), lat, lon, sats: v8, headingDeg: Number(v10.toFixed(1)), status: v9 });
           saveDB();
         }
       }
     }
 
-    // Auto-log verified tree
+    // Auto-log newly verified tree
     if (lastTreeCount >= 0 && v0 > lastTreeCount) {
       db.trees.unshift({
-        timestamp: new Date().toLocaleString(),
-        treeNo: v0,
-        diameterCm: Number(v2.toFixed(2)),
-        lat: lat !== null ? lat : DEFAULT_CENTER[0],
-        lon: lon !== null ? lon : DEFAULT_CENTER[1],
-        status: v9
+        surveyId: db.activeSurveyId, date: todayISO(), timestamp: new Date().toLocaleString(),
+        treeNo: v0, diameterCm: Number(v2.toFixed(2)),
+        lat: lat !== null ? lat : DEFAULT_CENTER[0], lon: lon !== null ? lon : DEFAULT_CENTER[1], status: v9
       });
       saveDB();
     }
@@ -426,34 +894,35 @@ async function pollBlynk() {
 
     // Auto-log Fire / Fault
     if ((v9.includes("FIRE") || v9.includes("FAULT")) && v9 !== lastDiagText) {
+      const type = v9.includes("FIRE") ? "WILDFIRE ALERT" : "SAFETY FAULT";
       db.incidents.unshift({
-        timestamp: new Date().toLocaleString(),
-        type: v9.includes("FIRE") ? "WILDFIRE ALERT" : "SAFETY FAULT",
-        details: v9,
-        lat: lat !== null ? lat : "",
-        lon: lon !== null ? lon : ""
+        surveyId: db.activeSurveyId, node: inferIncidentNode(type, v9),
+        timestamp: new Date().toLocaleString(), type, details: v9,
+        lat: lat !== null ? lat : "", lon: lon !== null ? lon : ""
       });
       saveDB();
     }
     lastDiagText = v9;
 
-    // Auto-log PIR rising edge
+    // Auto-log PIR motion rising edge
     if (v4 === 1 && lastPirState === 0) {
       db.incidents.unshift({
-        timestamp: new Date().toLocaleString(),
-        type: "WILDLIFE MOTION (PIR)",
+        surveyId: db.activeSurveyId, node: "Node A",
+        timestamp: new Date().toLocaleString(), type: "WILDLIFE MOTION (PIR)",
         details: "PIR sensor triggered on Node A (GPIO 19)",
-        lat: lat !== null ? lat : "",
-        lon: lon !== null ? lon : ""
+        lat: lat !== null ? lat : "", lon: lon !== null ? lon : ""
       });
       saveDB();
     }
     lastPirState = v4;
+    updateThreeNodeMonitor();
   } catch (err) {
     console.error("Blynk poll error:", err);
+    isRoverOnline = false;
     const badge = document.getElementById("connBadge");
     badge.innerHTML = `<span class="dot"></span>API ERROR`;
     badge.className = "pill offline";
+    updateThreeNodeMonitor();
   }
 }
 
@@ -473,81 +942,199 @@ async function writeBlynkPin(pin, val) {
 }
 
 // =========================================================================
-// EXPORTS: EXCEL (.xlsx), EDITABLE WORD (.doc), CSV (.csv)
+// INDOOR EXHIBITION LIVE PATROL SIMULATOR
+// =========================================================================
+let simStep = 0;
+function toggleSimulation() {
+  const btn = document.getElementById("btnSimulate");
+  const mdBtn = document.getElementById("mdSim");
+  if (isSimulating) {
+    clearInterval(simTimer);
+    simTimer = null;
+    isSimulating = false;
+    btn.textContent = "Simulate Live Patrol";
+    btn.classList.remove("sim-on");
+    if (mdBtn) mdBtn.textContent = "Simulate";
+    document.getElementById("sysMode").textContent = "STANDBY";
+    document.getElementById("connBadge").innerHTML = `<span class="dot"></span>OFFLINE`;
+    document.getElementById("connBadge").className = "pill offline";
+    updateThreeNodeMonitor();
+    return;
+  }
+
+  isSimulating = true;
+  simStep = 0;
+  btn.textContent = "Stop Simulation";
+  btn.classList.add("sim-on");
+  if (mdBtn) mdBtn.textContent = "Stop Sim";
+
+  const home = db.home || { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] };
+  const latM = 1 / 111111;
+  const lonM = 1 / (111111 * Math.cos((home.lat * Math.PI) / 180));
+  const half = boxSizeMeters * 0.38;
+
+  // Serpentine path across the patrol box
+  const pathOffsets = [
+    [-half, -half, 0], [0, -half, 0], [half, -half, 90],
+    [half, -half * 0.35, 180], [0, -half * 0.35, 180], [-half, -half * 0.35, 90],
+    [-half, half * 0.35, 0], [0, half * 0.35, 0], [half, half * 0.35, 90],
+    [half, half, 180], [0, half, 180], [-half, half, 270]
+  ];
+
+  // Add 4 corner waypoints for display
+  db.waypoints = [
+    { lat: home.lat + half * latM, lon: home.lon - half * lonM },
+    { lat: home.lat + half * latM, lon: home.lon + half * lonM },
+    { lat: home.lat - half * latM, lon: home.lon + half * lonM },
+    { lat: home.lat - half * latM, lon: home.lon - half * lonM }
+  ];
+
+  const runTick = () => {
+    const [dy, dx, hdg] = pathOffsets[simStep % pathOffsets.length];
+    const lat = Number((home.lat + dy * latM).toFixed(6));
+    const lon = Number((home.lon + dx * lonM).toFixed(6));
+    const sats = 14 + (simStep % 3);
+    const ts = new Date().toLocaleString();
+    lastSyncAt = new Date();
+    lastApiLatencyMs = 28 + (simStep % 15);
+
+    const status = (simStep % 4 === 3) ? "TURN 90 [9DOF]" : `GPS WP ${(simStep % 4) + 1}/4 [9DOF]`;
+    liveTelemetry = {
+      v0: db.trees.length, v1: filterBySurvey(db.trees).length, v2: liveTelemetry.v2,
+      v4: simStep === 5 ? 1 : 0, v5: `SERPENTINE ${boxSizeMeters}x${boxSizeMeters}m (4 WPs)`,
+      v7: `${lat}, ${lon}`, v8: sats, v9: status, v10: hdg, v35: "SIMULATION DEMO"
+    };
+
+    document.getElementById("connBadge").innerHTML = `<span class="dot"></span>SIMULATING`;
+    document.getElementById("connBadge").className = "pill online";
+    document.getElementById("sysMode").textContent = "AUTO (SIM)";
+    document.getElementById("sysLatency").textContent = `${lastApiLatencyMs} ms`;
+    document.getElementById("kSats").textContent = sats;
+    document.getElementById("kDiag").textContent = status;
+    document.getElementById("kRoute").textContent = `Route: ${liveTelemetry.v5}`;
+    document.getElementById("gpsCoordText").textContent = `${lat}, ${lon}`;
+    setCompass(hdg);
+
+    roverMarker.setLatLng([lat, lon]);
+    map.panTo([lat, lon]);
+    db.gpsTrack.push({ surveyId: db.activeSurveyId, timestamp: ts, lat, lon, sats, headingDeg: hdg, status });
+
+    // Log a simulated tree every 2 ticks
+    if (simStep % 2 === 0) {
+      const diam = Number((10.5 + Math.random() * 16.5).toFixed(1));
+      const treeNo = db.trees.length + 1;
+      db.trees.unshift({ surveyId: db.activeSurveyId, date: todayISO(), timestamp: ts, treeNo, diameterCm: diam, lat, lon, status });
+      liveTelemetry.v0 = db.trees.length;
+      liveTelemetry.v1 = filterBySurvey(db.trees).length;
+      liveTelemetry.v2 = diam;
+      document.getElementById("kTotal").textContent = liveTelemetry.v0;
+      document.getElementById("kToday").textContent = liveTelemetry.v1;
+      document.getElementById("kDiam").textContent = `${diam} cm`;
+    }
+
+    // Trigger 1 sample PIR event and 1 sample Obstacle Avoidance event
+    if (simStep === 5) {
+      db.incidents.unshift({ surveyId: db.activeSurveyId, node: "Node A", timestamp: ts, type: "WILDLIFE MOTION (PIR)", details: "PIR detected wildlife movement near patrol corridor", lat, lon });
+      document.getElementById("pirBadge").textContent = "PIR: MOTION!";
+      document.getElementById("pirBadge").className = "pill alert";
+    } else {
+      document.getElementById("pirBadge").textContent = "PIR: CLEAR";
+      document.getElementById("pirBadge").className = "pill neutral";
+    }
+    if (simStep === 8) {
+      db.incidents.unshift({ surveyId: db.activeSurveyId, node: "Node C", timestamp: ts, type: "OBSTACLE AVOIDED", details: "3-Stage Escape cleared obstacle (<25 cm) via Backoff-Turn-Fwd", lat, lon });
+    }
+
+    saveDB();
+    simStep++;
+    if (simStep >= pathOffsets.length) toggleSimulation();
+  };
+
+  runTick();
+  simTimer = setInterval(runTick, 1300);
+}
+
+// =========================================================================
+// EXPORTS: MULTI-SHEET EXCEL (.xlsx), REAL WORD (.docx), CSV & JSON BACKUP
 // =========================================================================
 function exportToExcel() {
   if (typeof XLSX === "undefined") {
-    alert("Excel library failed to load. Please check internet connection.");
+    alert("Excel library failed to load. Check internet connection.");
     return;
   }
   const wb = XLSX.utils.book_new();
-  const avgDiam = db.trees.length
-    ? Number((db.trees.reduce((s, t) => s + Number(t.diameterCm || 0), 0) / db.trees.length).toFixed(2))
-    : 0;
+  const trees = filterBySurvey(db.trees);
+  const track = filterBySurvey(db.gpsTrack);
+  const incidents = filterBySurvey(db.incidents);
+  const avgDiam = trees.length ? Number((trees.reduce((s, t) => s + Number(t.diameterCm || 0), 0) / trees.length).toFixed(2)) : 0;
+  const distM = Number(computeTrackDistance(track).toFixed(1));
+  const cov = computeCoverageGrid(track, db.home || { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] }, boxSizeMeters);
 
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([
     { Field: "Project", Value: "Smart Forest Rover (3-Node ESP32 Autonomous System)" },
     { Field: "Project Info", Value: PROJECT_INFO.organization },
     { Field: "Description", Value: PROJECT_INFO.subtitle },
-    { Field: "Firmware Suite", Value: "Node A V8.3.3 | Node B V7.3.3 | Node C V6.4.3" },
+    { Field: "Firmware Suite", Value: PROJECT_INFO.extraInfo },
+    { Field: "Selected Filter", Value: activeSurveyFilter === "ALL" ? "All Surveys" : surveyNameById(activeSurveyFilter) },
     { Field: "Generated On", Value: new Date().toLocaleString() },
-    { Field: "Total Trees Logged", Value: db.trees.length },
+    { Field: "Total Trees Logged", Value: trees.length },
     { Field: "Average Trunk Diameter (cm)", Value: avgDiam },
-    { Field: "GPS Track Points", Value: db.gpsTrack.length },
-    { Field: "Safety & PIR Events", Value: db.incidents.length }
+    { Field: "Survey Coverage (%)", Value: `${cov.pct}% (${cov.visitedCount}/${cov.totalCount} cells)` },
+    { Field: "Rover Distance Traveled (m)", Value: distM },
+    { Field: "Operating Time (mm:ss)", Value: formatOpTime(opSeconds) },
+    { Field: "Safety & PIR Events", Value: incidents.length }
   ]), "Summary");
 
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
-    db.trees.length ? db.trees.map((t, i) => ({
-      "Sr No": i + 1, "Timestamp": t.timestamp, "Tree Number": t.treeNo,
+    getSurveySummaries().map(s => ({
+      "Survey Session": s.name, "Date": s.startedAt, "Trees Counted": s.trees,
+      "Avg Diameter (cm)": s.avgDiam, "Distance (m)": s.dist, "Coverage (%)": s.covPct, "Safety Events": s.incidents
+    }))
+  ), "Survey_Comparison");
+
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
+    trees.length ? trees.map((t, i) => ({
+      "Sr No": i + 1, "Survey": surveyNameById(t.surveyId), "Timestamp": t.timestamp, "Tree Number": t.treeNo,
       "Trunk Diameter (cm)": t.diameterCm, "Latitude": t.lat, "Longitude": t.lon, "Status": t.status
     })) : [{ Note: "No tree records logged yet" }]
   ), "Tree_Census");
 
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
-    db.gpsTrack.length ? db.gpsTrack.map((p, i) => ({
-      "Point #": i + 1, "Timestamp": p.timestamp, "Latitude": p.lat, "Longitude": p.lon,
-      "Satellites": p.sats, "Heading (deg)": p.headingDeg, "Mode": p.status
+    track.length ? track.map((p, i) => ({
+      "Point #": i + 1, "Survey": surveyNameById(p.surveyId), "Timestamp": p.timestamp,
+      "Latitude": p.lat, "Longitude": p.lon, "Satellites": p.sats, "Heading (deg)": p.headingDeg, "Mode": p.status
     })) : [{ Note: "No GPS track points logged yet" }]
   ), "GPS_Tracking_Log");
 
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
-    db.incidents.length ? db.incidents.map((e, i) => ({
-      "Event #": i + 1, "Timestamp": e.timestamp, "Event Type": e.type,
-      "Details": e.details, "Latitude": e.lat, "Longitude": e.lon
+    incidents.length ? incidents.map((e, i) => ({
+      "Event #": i + 1, "Node": e.node || inferIncidentNode(e.type, e.details),
+      "Timestamp": e.timestamp, "Event Type": e.type, "Details": e.details, "Latitude": e.lat, "Longitude": e.lon
     })) : [{ Note: "No incidents recorded" }]
   ), "Safety_Incidents");
 
-  XLSX.writeFile(wb, `Smart_Forest_Rover_Data_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  XLSX.writeFile(wb, `Smart_Forest_Rover_Data_${todayISO()}.xlsx`);
 }
 
 // =========================================================================
 // REAL MICROSOFT WORD (.docx) GENERATOR — PURE JS OOXML (OPENS ON ALL PHONES)
 // =========================================================================
 function xmlEsc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
+  return String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 }
 
 function crc32Bytes(bytes) {
   let crc = 0xFFFFFFFF;
   for (let i = 0; i < bytes.length; i++) {
     crc ^= bytes[i];
-    for (let j = 0; j < 8; j++) {
-      crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
-    }
+    for (let j = 0; j < 8; j++) crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
   }
   return (crc ^ 0xFFFFFFFF) >>> 0;
 }
 
 function buildZipStore(files) {
   const enc = new TextEncoder();
-  const localParts = [];
-  const centralParts = [];
+  const localParts = [], centralParts = [];
   let offset = 0;
 
   files.forEach(({ name, content }) => {
@@ -558,42 +1145,21 @@ function buildZipStore(files) {
 
     const lh = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(lh.buffer);
-    lv.setUint32(0, 0x04034b50, true);
-    lv.setUint16(4, 20, true);
-    lv.setUint16(6, 0x0800, true);
-    lv.setUint16(8, 0, true);
-    lv.setUint16(10, 0, true);
-    lv.setUint16(12, 0x5421, true);
-    lv.setUint32(14, crc, true);
-    lv.setUint32(18, size, true);
-    lv.setUint32(22, size, true);
-    lv.setUint16(26, nameBytes.length, true);
-    lv.setUint16(28, 0, true);
+    lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true); lv.setUint16(10, 0, true); lv.setUint16(12, 0x5421, true);
+    lv.setUint32(14, crc, true); lv.setUint32(18, size, true); lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true); lv.setUint16(28, 0, true);
     lh.set(nameBytes, 30);
-
     localParts.push(lh, dataBytes);
 
     const ch = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(ch.buffer);
-    cv.setUint32(0, 0x02014b50, true);
-    cv.setUint16(4, 20, true);
-    cv.setUint16(6, 20, true);
-    cv.setUint16(8, 0x0800, true);
-    cv.setUint16(10, 0, true);
-    cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0x5421, true);
-    cv.setUint32(16, crc, true);
-    cv.setUint32(20, size, true);
-    cv.setUint32(24, size, true);
-    cv.setUint16(28, nameBytes.length, true);
-    cv.setUint16(30, 0, true);
-    cv.setUint16(32, 0, true);
-    cv.setUint16(34, 0, true);
-    cv.setUint16(36, 0, true);
-    cv.setUint32(38, 0, true);
+    cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true); cv.setUint16(10, 0, true); cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x5421, true); cv.setUint32(16, crc, true); cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true); cv.setUint16(28, nameBytes.length, true);
     cv.setUint32(42, offset, true);
     ch.set(nameBytes, 46);
-
     centralParts.push(ch);
     offset += lh.length + size;
   });
@@ -604,14 +1170,8 @@ function buildZipStore(files) {
 
   const eocd = new Uint8Array(22);
   const ev = new DataView(eocd.buffer);
-  ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(4, 0, true);
-  ev.setUint16(6, 0, true);
-  ev.setUint16(8, files.length, true);
-  ev.setUint16(10, files.length, true);
-  ev.setUint32(12, cdSize, true);
-  ev.setUint32(16, cdStart, true);
-  ev.setUint16(20, 0, true);
+  ev.setUint32(0, 0x06054b50, true); ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true); ev.setUint32(12, cdSize, true); ev.setUint32(16, cdStart, true);
 
   const out = new Uint8Array(offset + cdSize + eocd.length);
   let pos = 0;
@@ -632,145 +1192,170 @@ function wPara(text, opts = {}) {
 
 function wTable(headers, rows) {
   const tblPr = `<w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:left w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:right w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="C5D6CC"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="C5D6CC"/></w:tblBorders></w:tblPr>`;
-
-  const hdrCells = headers.map(h =>
-    `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="133A2A"/><w:tcMar><w:top w:w="80" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tcMar></w:tcPr>${wPara(h, { size: 19, bold: true, color: "FFFFFF", after: 0 })}</w:tc>`
-  ).join("");
-
+  const hdrCells = headers.map(h => `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="133A2A"/><w:tcMar><w:top w:w="80" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:left w:w="90" w:type="dxa"/><w:right w:w="90" w:type="dxa"/></w:tcMar></w:tcPr>${wPara(h, { size: 18, bold: true, color: "FFFFFF", after: 0 })}</w:tc>`).join("");
   const bodyRows = rows.map((r, idx) => {
     const fill = idx % 2 === 1 ? "F2F7F4" : "FFFFFF";
-    const cells = r.map(val =>
-      `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${fill}"/><w:tcMar><w:top w:w="65" w:type="dxa"/><w:bottom w:w="65" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tcMar></w:tcPr>${wPara(val, { size: 19, color: "1B2A22", after: 0 })}</w:tc>`
-    ).join("");
-    return `<w:tr>${cells}</w:tr>`;
+    return `<w:tr>${r.map(val => `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${fill}"/><w:tcMar><w:top w:w="60" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:left w:w="90" w:type="dxa"/><w:right w:w="90" w:type="dxa"/></w:tcMar></w:tcPr>${wPara(val, { size: 18, color: "1B2A22", after: 0 })}</w:tc>`).join("")}</w:tr>`;
   }).join("");
-
   return `<w:tbl>${tblPr}<w:tr>${hdrCells}</w:tr>${bodyRows}</w:tbl>`;
 }
 
 function exportToWordDoc() {
-  const avgDiam = db.trees.length
-    ? (db.trees.reduce((s, t) => s + Number(t.diameterCm || 0), 0) / db.trees.length).toFixed(2)
-    : "0.00";
+  const trees = filterBySurvey(db.trees);
+  const track = filterBySurvey(db.gpsTrack);
+  const incidents = filterBySurvey(db.incidents);
+  const avgDiam = trees.length ? (trees.reduce((s, t) => s + Number(t.diameterCm || 0), 0) / trees.length).toFixed(2) : "0.00";
+  const distM = computeTrackDistance(track).toFixed(1);
+  const cov = computeCoverageGrid(track, db.home || { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] }, boxSizeMeters);
 
   const summaryTable = wTable(
-    ["Total Trees Logged", "Average Trunk Diameter", "GPS Track Points", "Safety / PIR Events"],
-    [[String(db.trees.length), `${avgDiam} cm`, String(db.gpsTrack.length), String(db.incidents.length)]]
+    ["Trees Logged", "Avg Diameter", "Coverage (%)", "Distance (m)", "Op Time", "Safety Events"],
+    [[String(trees.length), `${avgDiam} cm`, `${cov.pct}%`, `${distM} m`, formatOpTime(opSeconds), String(incidents.length)]]
   );
 
-  const treeData = db.trees.length
-    ? db.trees.map((t, i) => [String(i + 1), t.timestamp, `#${t.treeNo}`, `${t.diameterCm} cm`, String(t.lat), String(t.lon), t.status])
-    : [["-", "No tree records logged yet", "-", "-", "-", "-", "-"]];
-  const treeTable = wTable(["#", "Timestamp", "Tree No.", "Diameter", "Latitude", "Longitude", "Status"], treeData);
+  const compTable = wTable(
+    ["Survey", "Date", "Trees", "Avg Diam", "Distance", "Coverage", "Events"],
+    getSurveySummaries().map(s => [s.name, s.startedAt, String(s.trees), `${s.avgDiam} cm`, `${s.dist} m`, `${s.covPct}%`, String(s.incidents)])
+  );
 
-  const gpsData = db.gpsTrack.length
-    ? db.gpsTrack.slice(-50).map((p, i) => [String(i + 1), p.timestamp, String(p.lat), String(p.lon), String(p.sats), `${p.headingDeg} deg`, p.status])
-    : [["-", "No GPS tracking points logged yet", "-", "-", "-", "-", "-"]];
-  const gpsTable = wTable(["#", "Timestamp", "Latitude", "Longitude", "Sats", "Heading", "Mode"], gpsData);
+  const treeData = trees.length
+    ? trees.map((t, i) => [String(i + 1), surveyNameById(t.surveyId), t.timestamp, `#${t.treeNo}`, `${t.diameterCm} cm`, `${t.lat}, ${t.lon}`, t.status])
+    : [["-", "-", "No tree records logged yet", "-", "-", "-", "-"]];
+  const treeTable = wTable(["#", "Survey", "Timestamp", "Tree No.", "Diameter", "GPS Coords", "Status"], treeData);
 
-  const incData = db.incidents.length
-    ? db.incidents.map((e, i) => [String(i + 1), e.timestamp, e.type, e.details, `${e.lat}${e.lon ? ", " + e.lon : ""}`])
-    : [["-", "No safety or wildlife incidents recorded", "-", "-", "-"]];
-  const incTable = wTable(["#", "Timestamp", "Event Type", "Details", "GPS Location"], incData);
+  const incData = incidents.length
+    ? incidents.map((e, i) => [String(i + 1), e.node || inferIncidentNode(e.type, e.details), e.timestamp, e.type, e.details])
+    : [["-", "-", "No safety or wildlife incidents recorded", "-", "-"]];
+  const incTable = wTable(["#", "Node", "Timestamp", "Event Type", "Details"], incData);
 
   const bodyXml = [
     wPara(PROJECT_INFO.title, { size: 32, bold: true, color: "133A2A", after: 60 }),
-    wPara(PROJECT_INFO.subtitle, { size: 21, color: "1F5E43", after: 40 }),
+    wPara(PROJECT_INFO.subtitle, { size: 20, color: "1F5E43", after: 40 }),
     PROJECT_INFO.organization ? wPara(`Project Info: ${PROJECT_INFO.organization}`, { size: 20, bold: true, color: "1B2A22", after: 30 }) : "",
-    wPara(`${PROJECT_INFO.extraInfo}  |  Generated: ${new Date().toLocaleString()}`, { size: 18, color: "52665B", after: 180 }),
-
-    wPara("1. Survey Summary", { size: 25, bold: true, color: "1F5E43", before: 120, after: 80 }),
+    wPara(`${PROJECT_INFO.extraInfo}  |  Generated: ${new Date().toLocaleString()}`, { size: 18, color: "52665B", after: 160 }),
+    wPara("1. Mission Summary", { size: 24, bold: true, color: "1F5E43", before: 100, after: 70 }),
     summaryTable,
-
-    wPara("2. Tree Census Database", { size: 25, bold: true, color: "1F5E43", before: 220, after: 80 }),
+    wPara("2. Historical Survey Comparison", { size: 24, bold: true, color: "1F5E43", before: 200, after: 70 }),
+    compTable,
+    wPara("3. Tree Census Database", { size: 24, bold: true, color: "1F5E43", before: 200, after: 70 }),
     treeTable,
-
-    wPara("3. Recent GPS Tracking Points (Latest 50)", { size: 25, bold: true, color: "1F5E43", before: 220, after: 80 }),
-    gpsTable,
-
-    wPara("4. Safety & Wildlife Incident Log", { size: 25, bold: true, color: "1F5E43", before: 220, after: 80 }),
+    wPara("4. Per-Node Safety & Wildlife Incident Log", { size: 24, bold: true, color: "1F5E43", before: 200, after: 70 }),
     incTable,
-
-    `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>`
+    `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000"/></w:sectPr>`
   ].join("");
 
-  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-</Types>`;
-
-  const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>`;
-
-  const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
-
-  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>${bodyXml}</w:body>
-</w:document>`;
-
   const zipBytes = buildZipStore([
-    { name: "[Content_Types].xml", content: contentTypesXml },
-    { name: "_rels/.rels", content: relsXml },
-    { name: "word/_rels/document.xml.rels", content: docRelsXml },
-    { name: "word/document.xml", content: documentXml }
+    { name: "[Content_Types].xml", content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>` },
+    { name: "_rels/.rels", content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>` },
+    { name: "word/_rels/document.xml.rels", content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>` },
+    { name: "word/document.xml", content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${bodyXml}</w:body></w:document>` }
   ]);
 
-  const blob = new Blob([zipBytes], {
-    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-  });
+  const blob = new Blob([zipBytes], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `Smart_Forest_Rover_Report_${new Date().toISOString().slice(0, 10)}.docx`;
+  a.download = `Smart_Forest_Rover_Report_${todayISO()}.docx`;
   document.body.appendChild(a);
   a.click();
-  setTimeout(() => {
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, 500);
+  setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
 }
 
 function exportToCsv() {
-  const header = "SrNo,Timestamp,TreeNo,DiameterCm,Latitude,Longitude,Status";
-  const rows = db.trees.map((t, i) =>
-    [i + 1, `"${t.timestamp}"`, t.treeNo, t.diameterCm, t.lat, t.lon, `"${t.status}"`].join(",")
-  );
+  const trees = filterBySurvey(db.trees);
+  const header = "SrNo,Survey,Timestamp,TreeNo,DiameterCm,Latitude,Longitude,Status";
+  const rows = trees.map((t, i) => [i + 1, `"${surveyNameById(t.surveyId)}"`, `"${t.timestamp}"`, t.treeNo, t.diameterCm, t.lat, t.lon, `"${t.status}"`].join(","));
   const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `Smart_Forest_Rover_Trees_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = `Smart_Forest_Rover_Trees_${todayISO()}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function backupJson() {
+  const blob = new Blob([JSON.stringify(db, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `Smart_Forest_Rover_Backup_${todayISO()}.json`;
   a.click();
   URL.revokeObjectURL(url);
 }
 
 // =========================================================================
-// TABLES, TABS & BUTTON EVENTS
+// TABLES, TABS & MASTER VIEW REFRESH
 // =========================================================================
 function renderTables() {
-  document.getElementById("cntTrees").textContent = db.trees.length;
-  document.getElementById("cntGps").textContent = db.gpsTrack.length;
-  document.getElementById("cntInc").textContent = db.incidents.length;
+  const trees = filterBySurvey(db.trees);
+  const track = filterBySurvey(db.gpsTrack);
+  const incidents = filterBySurvey(db.incidents);
 
-  document.getElementById("treeTableBody").innerHTML = db.trees.length
-    ? db.trees.map((t, i) => `<tr><td>${i + 1}</td><td>${t.timestamp}</td><td><strong>#${t.treeNo}</strong></td><td>${t.diameterCm} cm</td><td class="mono">${t.lat}</td><td class="mono">${t.lon}</td><td>${t.status}</td></tr>`).join("")
-    : `<tr><td colspan="7" class="muted">No tree records yet. Connect Blynk or click "+ Add Test Tree".</td></tr>`;
+  document.getElementById("cntTrees").textContent = trees.length;
+  document.getElementById("cntGps").textContent = track.length;
+  document.getElementById("cntInc").textContent = incidents.length;
 
-  document.getElementById("gpsTableBody").innerHTML = db.gpsTrack.length
-    ? db.gpsTrack.slice().reverse().map((p, i) => `<tr><td>${db.gpsTrack.length - i}</td><td>${p.timestamp}</td><td class="mono">${p.lat}</td><td class="mono">${p.lon}</td><td>${p.sats}</td><td>${p.headingDeg}&deg;</td><td>${p.status}</td></tr>`).join("")
-    : `<tr><td colspan="7" class="muted">No GPS tracking points logged yet.</td></tr>`;
+  document.getElementById("treeTableBody").innerHTML = trees.length
+    ? trees.map((t, i) => `
+        <tr class="clickable" data-lat="${t.lat}" data-lon="${t.lon}">
+          <td>${i + 1}</td>
+          <td>${surveyNameById(t.surveyId)}</td>
+          <td>${t.timestamp}</td>
+          <td><strong>#${t.treeNo}</strong></td>
+          <td>${t.diameterCm} cm</td>
+          <td class="mono">${t.lat}</td>
+          <td class="mono">${t.lon}</td>
+          <td>${t.status}</td>
+        </tr>`).join("")
+    : `<tr><td colspan="8" class="muted">No tree records yet. Connect Blynk, click "Simulate Live Patrol", or "+ Test Tree".</td></tr>`;
 
-  document.getElementById("incTableBody").innerHTML = db.incidents.length
-    ? db.incidents.map((e, i) => `<tr><td>${i + 1}</td><td>${e.timestamp}</td><td><strong>${e.type}</strong></td><td>${e.details}</td><td class="mono">${e.lat}${e.lon ? ", " + e.lon : ""}</td></tr>`).join("")
-    : `<tr><td colspan="5" class="muted">No safety or wildlife incidents recorded.</td></tr>`;
+  document.querySelectorAll("#treeTableBody tr.clickable").forEach(tr => {
+    tr.addEventListener("click", () => {
+      const lat = parseFloat(tr.dataset.lat), lon = parseFloat(tr.dataset.lon);
+      if (!isNaN(lat) && !isNaN(lon)) {
+        document.getElementById("tracking").scrollIntoView({ behavior: "smooth" });
+        map.setView([lat, lon], 20);
+      }
+    });
+  });
+
+  document.getElementById("gpsTableBody").innerHTML = track.length
+    ? track.slice().reverse().map((p, i) => `
+        <tr>
+          <td>${track.length - i}</td>
+          <td>${surveyNameById(p.surveyId)}</td>
+          <td>${p.timestamp}</td>
+          <td class="mono">${p.lat}</td>
+          <td class="mono">${p.lon}</td>
+          <td>${p.sats}</td>
+          <td>${p.headingDeg}&deg;</td>
+          <td>${p.status}</td>
+        </tr>`).join("")
+    : `<tr><td colspan="8" class="muted">No GPS tracking points logged yet.</td></tr>`;
+
+  document.getElementById("incTableBody").innerHTML = incidents.length
+    ? incidents.map((e, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td><strong>${e.node || inferIncidentNode(e.type, e.details)}</strong></td>
+          <td>${e.timestamp}</td>
+          <td><strong>${e.type}</strong></td>
+          <td>${e.details}</td>
+          <td class="mono">${e.lat}${e.lon ? ", " + e.lon : ""}</td>
+        </tr>`).join("")
+    : `<tr><td colspan="6" class="muted">No safety or wildlife incidents recorded.</td></tr>`;
 }
 
+function refreshAllViews() {
+  populateSurveyDropdown();
+  renderTables();
+  const cov = redrawMap();
+  updateAnalyticsAndKpis(cov);
+  updateThreeNodeMonitor();
+}
+
+// Tabs
 document.querySelectorAll(".tab").forEach(btn => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
@@ -780,11 +1365,34 @@ document.querySelectorAll(".tab").forEach(btn => {
   });
 });
 
+// =========================================================================
+// BUTTON EVENT HANDLERS
+// =========================================================================
+document.getElementById("surveySelect").addEventListener("change", (e) => {
+  activeSurveyFilter = e.target.value;
+  refreshAllViews();
+});
+
+document.getElementById("btnNewSurvey").addEventListener("click", () => {
+  const num = db.surveys.length + 1;
+  const id = `S${num}`;
+  db.surveys.push({ id, name: `Survey #${num}`, startedAt: todayISO(), opSeconds: 0 });
+  db.activeSurveyId = id;
+  activeSurveyFilter = id;
+  opSeconds = 0;
+  saveDB();
+});
+
+document.getElementById("btnSimulate").addEventListener("click", toggleSimulation);
+document.getElementById("mdSim").addEventListener("click", toggleSimulation);
+document.getElementById("mdExport").addEventListener("click", exportToExcel);
+
 document.getElementById("btnConnect").addEventListener("click", () => {
   const { server, token } = getBlynkConfig();
   if (!token) return alert("Paste your BLYNK_AUTH_TOKEN first.");
   localStorage.setItem("sfr_blynk_srv", server);
   localStorage.setItem("sfr_blynk_tok", token);
+  if (isSimulating) toggleSimulation();
   if (pollTimer) clearInterval(pollTimer);
   pollBlynk();
   pollTimer = setInterval(pollBlynk, 2000);
@@ -793,9 +1401,11 @@ document.getElementById("btnConnect").addEventListener("click", () => {
 document.getElementById("btnDisconnect").addEventListener("click", () => {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = null;
-  const badge = document.getElementById("connBadge");
-  badge.innerHTML = `<span class="dot"></span>DISCONNECTED`;
-  badge.className = "pill offline";
+  isRoverOnline = false;
+  document.getElementById("connBadge").innerHTML = `<span class="dot"></span>DISCONNECTED`;
+  document.getElementById("connBadge").className = "pill offline";
+  document.getElementById("sysMode").textContent = "STANDBY";
+  updateThreeNodeMonitor();
 });
 
 document.getElementById("btnToggleAuto").addEventListener("click", async () => {
@@ -816,6 +1426,7 @@ document.getElementById("btnReset").addEventListener("click", async () => {
     if (await writeBlynkPin(pin, next)) {
       bypassState[pin] = next;
       updateBypassChips();
+      updateThreeNodeMonitor();
       setTimeout(pollBlynk, 400);
     }
   });
@@ -824,42 +1435,67 @@ document.getElementById("btnReset").addEventListener("click", async () => {
 document.getElementById("btnSendV27").addEventListener("click", async () => {
   const val = document.getElementById("v27Input").value.trim();
   if (!val) return alert("Enter coordinates or tap the map first.");
-  if (await writeBlynkPin("V27", val)) {
+  // Also store locally as waypoint / home for instant map visualization
+  const clean = val.replace(/^HOME:/i, "").trim();
+  const parts = clean.split(",");
+  if (parts.length === 2 && !isNaN(parseFloat(parts[0])) && !isNaN(parseFloat(parts[1]))) {
+    const pt = { lat: parseFloat(parts[0]), lon: parseFloat(parts[1]) };
+    if (/^HOME:/i.test(val)) db.home = pt;
+    else db.waypoints.push(pt);
+    saveDB();
+  }
+  const { token } = getBlynkConfig();
+  if (token && await writeBlynkPin("V27", val)) {
     alert("Sent to Rover (V27): " + val);
     setTimeout(pollBlynk, 500);
+  } else if (!token) {
+    alert("Waypoint plotted on map locally. Connect Blynk Token to transmit to rover.");
   }
 });
 
 document.getElementById("btnSaveSurv").addEventListener("click", async () => {
-  if (await writeBlynkPin("V27", "SAVE_SURV")) {
-    alert("Sent SAVE_SURV to Node B (saves current waypoints to NVS flash).");
-  }
+  if (await writeBlynkPin("V27", "SAVE_SURV")) alert("Sent SAVE_SURV to Node B (NVS flash).");
 });
 
 document.getElementById("btnClearWps").addEventListener("click", async () => {
-  if (await writeBlynkPin("V28", 1)) {
+  db.waypoints = [];
+  saveDB();
+  const { token } = getBlynkConfig();
+  if (token && await writeBlynkPin("V28", 1)) {
     setTimeout(() => writeBlynkPin("V28", 0), 300);
     alert("Cleared GPS Waypoints (V28).");
   }
 });
 
 document.getElementById("btnAddDemoRow").addEventListener("click", () => {
-  const n = db.trees.length + 1;
-  const lat = Number((DEFAULT_CENTER[0] + (Math.random() - 0.5) * 0.00045).toFixed(6));
-  const lon = Number((DEFAULT_CENTER[1] + (Math.random() - 0.5) * 0.00045).toFixed(6));
-  const diam = Number((9 + Math.random() * 19).toFixed(1));
+  const home = db.home || { lat: DEFAULT_CENTER[0], lon: DEFAULT_CENTER[1] };
+  const latM = 1 / 111111;
+  const lonM = 1 / (111111 * Math.cos((home.lat * Math.PI) / 180));
+  const half = boxSizeMeters * 0.42;
+  const lat = Number((home.lat + (Math.random() * 2 - 1) * half * latM).toFixed(6));
+  const lon = Number((home.lon + (Math.random() * 2 - 1) * half * lonM).toFixed(6));
+  const diam = Number((9.5 + Math.random() * 18.5).toFixed(1));
   const hdg = Number((Math.random() * 360).toFixed(1));
   const ts = new Date().toLocaleString();
+  const treeNo = db.trees.length + 1;
 
-  db.trees.unshift({ timestamp: ts, treeNo: n, diameterCm: diam, lat, lon, status: "GPS WP 1/4 [9DOF]" });
-  db.gpsTrack.push({ timestamp: ts, lat, lon, sats: 15, headingDeg: hdg, status: "GPS WP 1/4 [9DOF]" });
+  lastSyncAt = new Date();
+  liveTelemetry.v0 = treeNo;
+  liveTelemetry.v1 = filterBySurvey(db.trees).length + 1;
+  liveTelemetry.v2 = diam;
+  liveTelemetry.v8 = 15;
+  liveTelemetry.v9 = "GPS WP 1/4 [9DOF]";
+  liveTelemetry.v10 = hdg;
+
+  db.trees.unshift({ surveyId: db.activeSurveyId, date: todayISO(), timestamp: ts, treeNo, diameterCm: diam, lat, lon, status: liveTelemetry.v9 });
+  db.gpsTrack.push({ surveyId: db.activeSurveyId, timestamp: ts, lat, lon, sats: 15, headingDeg: hdg, status: liveTelemetry.v9 });
 
   document.getElementById("kTotal").textContent = db.trees.length;
-  document.getElementById("kToday").textContent = db.trees.length;
+  document.getElementById("kToday").textContent = filterBySurvey(db.trees).length;
   document.getElementById("kDiam").textContent = `${diam} cm`;
   document.getElementById("kSats").textContent = "15";
-  document.getElementById("kDiag").textContent = "GPS WP 1/4 [9DOF]";
-  document.getElementById("gpsCoordText").textContent = `Coordinates: ${lat}, ${lon}`;
+  document.getElementById("kDiag").textContent = liveTelemetry.v9;
+  document.getElementById("gpsCoordText").textContent = `${lat}, ${lon}`;
   setCompass(hdg);
   roverMarker.setLatLng([lat, lon]);
   map.panTo([lat, lon]);
@@ -867,9 +1503,11 @@ document.getElementById("btnAddDemoRow").addEventListener("click", () => {
 });
 
 document.getElementById("btnClearData").addEventListener("click", () => {
-  if (confirm("Clear all locally saved Tree, GPS, and Incident logs?")) {
-    db = { trees: [], gpsTrack: [], incidents: [] };
+  if (confirm("Clear all locally saved Surveys, Trees, GPS Tracks, and Incident logs?")) {
+    db = defaultDB();
+    activeSurveyFilter = "ALL";
     lastTreeCount = -1;
+    opSeconds = 0;
     saveDB();
   }
 });
@@ -877,17 +1515,51 @@ document.getElementById("btnClearData").addEventListener("click", () => {
 document.getElementById("btnExportExcel").addEventListener("click", exportToExcel);
 document.getElementById("btnExportDoc").addEventListener("click", exportToWordDoc);
 document.getElementById("btnExportCsv").addEventListener("click", exportToCsv);
+document.getElementById("btnBackupJson").addEventListener("click", backupJson);
+document.getElementById("btnRestoreJson").addEventListener("click", () => document.getElementById("restoreFileInput").click());
+document.getElementById("restoreFileInput").addEventListener("change", (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(String(reader.result));
+      if (!Array.isArray(parsed.trees)) throw new Error("Invalid backup format");
+      db = Object.assign(defaultDB(), parsed);
+      activeSurveyFilter = "ALL";
+      saveDB();
+      alert("Backup restored successfully!");
+    } catch (err) {
+      alert("Could not restore JSON backup: " + err.message);
+    }
+  };
+  reader.readAsText(file);
+  e.target.value = "";
+});
+
+// Live 1-second heartbeat clock (Last Sync age + Operating Timer)
+clockTimer = setInterval(() => {
+  if (isRoverOnline || isSimulating) {
+    opSeconds++;
+    document.getElementById("sysOpTime").textContent = formatOpTime(opSeconds);
+    document.getElementById("kOpFoot").textContent = `Op Time: ${formatOpTime(opSeconds)}`;
+  }
+  if (lastSyncAt) {
+    const age = Math.max(0, Math.round((Date.now() - lastSyncAt.getTime()) / 1000));
+    document.getElementById("sysLastSync").textContent = `${age}s ago`;
+  }
+}, 1000);
 
 // Sync custom subtitle from PROJECT_INFO
 const subEl = document.getElementById("portalSubtitle");
 if (subEl) subEl.textContent = PROJECT_INFO.subtitle + (PROJECT_INFO.organization ? " • " + PROJECT_INFO.organization : "");
 
-// Initialize on load
+// Boot sequence
 document.getElementById("blynkServer").value = localStorage.getItem("sfr_blynk_srv") || "blr1.blynk.cloud";
 document.getElementById("blynkToken").value = localStorage.getItem("sfr_blynk_tok") || "";
+applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+applyExhibitionMode();
 updateBypassChips();
 initCharts();
-renderTables();
-redrawMap();
-updateCharts();
 setCompass(214.5);
+refreshAllViews();
