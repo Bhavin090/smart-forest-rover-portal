@@ -2,8 +2,18 @@
 // SMART FOREST ROVER — MODERN MISSION CONTROL & DATA PORTAL (V8.3.3)
 // =========================================================================
 
+// =========================================================================
+// CUSTOMIZE YOUR EXHIBITION / REPORT INFO HERE (Replaces School & Guide)
+// =========================================================================
+const PROJECT_INFO = {
+  title: "Smart Forest Rover — Survey & Tracking Report",
+  subtitle: "Autonomous 3-Node ESP32 Forest Survey, Tree Census & Wildfire Alerting System",
+  organization: "Smart Forest Rover Project Team", // Replace with your custom info or leave blank ""
+  extraInfo: "Exhibition Demo • Node A V8.3.3 | Node B V7.3.3 | Node C V6.4.3"
+};
+
 const STORAGE_KEY = "sfr_modern_portal_db_v2";
-const DEFAULT_CENTER = [21.412836, 73.948600]; // Rumkitalav / Tapi tested coordinates
+const DEFAULT_CENTER = [21.412836, 73.948600]; // Default field test coordinates
 
 let db = loadDB();
 let pollTimer = null;
@@ -477,8 +487,8 @@ function exportToExcel() {
 
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([
     { Field: "Project", Value: "Smart Forest Rover (3-Node ESP32 Autonomous System)" },
-    { Field: "School", Value: "Government Secondary School, Rumkitalav (Ta. Nizar, Dist. Tapi, Gujarat)" },
-    { Field: "Guide Teacher", Value: "Bhavinkumar Dattubhai Gamit" },
+    { Field: "Project Info", Value: PROJECT_INFO.organization },
+    { Field: "Description", Value: PROJECT_INFO.subtitle },
     { Field: "Firmware Suite", Value: "Node A V8.3.3 | Node B V7.3.3 | Node C V6.4.3" },
     { Field: "Generated On", Value: new Date().toLocaleString() },
     { Field: "Total Trees Logged", Value: db.trees.length },
@@ -511,64 +521,219 @@ function exportToExcel() {
   XLSX.writeFile(wb, `Smart_Forest_Rover_Data_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
+// =========================================================================
+// REAL MICROSOFT WORD (.docx) GENERATOR — PURE JS OOXML (OPENS ON ALL PHONES)
+// =========================================================================
+function xmlEsc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function crc32Bytes(bytes) {
+  let crc = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i];
+    for (let j = 0; j < 8; j++) {
+      crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
+    }
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function buildZipStore(files) {
+  const enc = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  files.forEach(({ name, content }) => {
+    const nameBytes = enc.encode(name);
+    const dataBytes = (content instanceof Uint8Array) ? content : enc.encode(content);
+    const crc = crc32Bytes(dataBytes);
+    const size = dataBytes.length;
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0x5421, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, size, true);
+    lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    lh.set(nameBytes, 30);
+
+    localParts.push(lh, dataBytes);
+
+    const ch = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(ch.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x5421, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    ch.set(nameBytes, 46);
+
+    centralParts.push(ch);
+    offset += lh.length + size;
+  });
+
+  const cdStart = offset;
+  let cdSize = 0;
+  centralParts.forEach(p => { cdSize += p.length; });
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdStart, true);
+  ev.setUint16(20, 0, true);
+
+  const out = new Uint8Array(offset + cdSize + eocd.length);
+  let pos = 0;
+  localParts.forEach(p => { out.set(p, pos); pos += p.length; });
+  centralParts.forEach(p => { out.set(p, pos); pos += p.length; });
+  out.set(eocd, pos);
+  return out;
+}
+
+function wPara(text, opts = {}) {
+  const size = opts.size || 22;
+  const bold = opts.bold ? "<w:b/>" : "";
+  const color = opts.color ? `<w:color w:val="${opts.color}"/>` : "";
+  const spaceBefore = opts.before ? ` w:before="${opts.before}"` : "";
+  const spaceAfter = opts.after !== undefined ? ` w:after="${opts.after}"` : ' w:after="100"';
+  return `<w:p><w:pPr><w:spacing${spaceBefore}${spaceAfter}/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>${bold}${color}<w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr><w:t xml:space="preserve">${xmlEsc(text)}</w:t></w:r></w:p>`;
+}
+
+function wTable(headers, rows) {
+  const tblPr = `<w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:left w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:right w:val="single" w:sz="4" w:space="0" w:color="9AB4A6"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="C5D6CC"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="C5D6CC"/></w:tblBorders></w:tblPr>`;
+
+  const hdrCells = headers.map(h =>
+    `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="133A2A"/><w:tcMar><w:top w:w="80" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tcMar></w:tcPr>${wPara(h, { size: 19, bold: true, color: "FFFFFF", after: 0 })}</w:tc>`
+  ).join("");
+
+  const bodyRows = rows.map((r, idx) => {
+    const fill = idx % 2 === 1 ? "F2F7F4" : "FFFFFF";
+    const cells = r.map(val =>
+      `<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${fill}"/><w:tcMar><w:top w:w="65" w:type="dxa"/><w:bottom w:w="65" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tcMar></w:tcPr>${wPara(val, { size: 19, color: "1B2A22", after: 0 })}</w:tc>`
+    ).join("");
+    return `<w:tr>${cells}</w:tr>`;
+  }).join("");
+
+  return `<w:tbl>${tblPr}<w:tr>${hdrCells}</w:tr>${bodyRows}</w:tbl>`;
+}
+
 function exportToWordDoc() {
   const avgDiam = db.trees.length
     ? (db.trees.reduce((s, t) => s + Number(t.diameterCm || 0), 0) / db.trees.length).toFixed(2)
     : "0.00";
 
-  const treeRows = db.trees.length
-    ? db.trees.map((t, i) => `<tr><td>${i + 1}</td><td>${t.timestamp}</td><td>#${t.treeNo}</td><td>${t.diameterCm} cm</td><td>${t.lat}</td><td>${t.lon}</td><td>${t.status}</td></tr>`).join("")
-    : `<tr><td colspan="7">No tree records logged yet.</td></tr>`;
+  const summaryTable = wTable(
+    ["Total Trees Logged", "Average Trunk Diameter", "GPS Track Points", "Safety / PIR Events"],
+    [[String(db.trees.length), `${avgDiam} cm`, String(db.gpsTrack.length), String(db.incidents.length)]]
+  );
 
-  const incRows = db.incidents.length
-    ? db.incidents.map((e, i) => `<tr><td>${i + 1}</td><td>${e.timestamp}</td><td>${e.type}</td><td>${e.details}</td><td>${e.lat}${e.lon ? ", " + e.lon : ""}</td></tr>`).join("")
-    : `<tr><td colspan="5">No safety or wildlife incidents recorded.</td></tr>`;
+  const treeData = db.trees.length
+    ? db.trees.map((t, i) => [String(i + 1), t.timestamp, `#${t.treeNo}`, `${t.diameterCm} cm`, String(t.lat), String(t.lon), t.status])
+    : [["-", "No tree records logged yet", "-", "-", "-", "-", "-"]];
+  const treeTable = wTable(["#", "Timestamp", "Tree No.", "Diameter", "Latitude", "Longitude", "Status"], treeData);
 
-  const html = `
-    <html xmlns:o="urn:schemas-microsoft-com:office:office"
-          xmlns:w="urn:schemas-microsoft-com:office:word"
-          xmlns="http://www.w3.org/TR/REC-html40">
-    <head><meta charset="utf-8" /><title>Smart Forest Rover Report</title>
-    <style>
-      body { font-family: Calibri, Arial, sans-serif; color: #1b2a22; font-size: 11pt; }
-      h1 { color: #133a2a; border-bottom: 2px solid #c9a24b; padding-bottom: 4px; }
-      h2 { color: #1f5e43; margin-top: 18px; }
-      table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 10pt; }
-      th, td { border: 1px solid #9ab4a6; padding: 6px 8px; text-align: left; }
-      th { background-color: #133a2a; color: #ffffff; }
-    </style></head>
-    <body>
-      <h1>Smart Forest Rover &mdash; Survey &amp; Tracking Report</h1>
-      <p>
-        <strong>School:</strong> Government Secondary School, Rumkitalav (Ta. Nizar, Dist. Tapi, Gujarat)<br/>
-        <strong>Guide Teacher:</strong> Bhavinkumar Dattubhai Gamit<br/>
-        <strong>Firmware Suite:</strong> Node A V8.3.3 &bull; Node B V7.3.3 &bull; Node C V6.4.3<br/>
-        <strong>Generated On:</strong> ${new Date().toLocaleString()}
-      </p>
-      <h2>1. Survey Summary</h2>
-      <table>
-        <tr><th>Total Trees Logged</th><th>Average Trunk Diameter</th><th>GPS Track Points</th><th>Safety / PIR Events</th></tr>
-        <tr><td>${db.trees.length}</td><td>${avgDiam} cm</td><td>${db.gpsTrack.length}</td><td>${db.incidents.length}</td></tr>
-      </table>
-      <h2>2. Tree Census Database</h2>
-      <table>
-        <tr><th>#</th><th>Timestamp</th><th>Tree No.</th><th>Diameter</th><th>Latitude</th><th>Longitude</th><th>Status</th></tr>
-        ${treeRows}
-      </table>
-      <h2>3. Safety &amp; Wildlife Incident Log</h2>
-      <table>
-        <tr><th>#</th><th>Timestamp</th><th>Event Type</th><th>Details</th><th>GPS Location</th></tr>
-        ${incRows}
-      </table>
-    </body></html>`;
+  const gpsData = db.gpsTrack.length
+    ? db.gpsTrack.slice(-50).map((p, i) => [String(i + 1), p.timestamp, String(p.lat), String(p.lon), String(p.sats), `${p.headingDeg} deg`, p.status])
+    : [["-", "No GPS tracking points logged yet", "-", "-", "-", "-", "-"]];
+  const gpsTable = wTable(["#", "Timestamp", "Latitude", "Longitude", "Sats", "Heading", "Mode"], gpsData);
 
-  const blob = new Blob(["\ufeff", html], { type: "application/msword" });
+  const incData = db.incidents.length
+    ? db.incidents.map((e, i) => [String(i + 1), e.timestamp, e.type, e.details, `${e.lat}${e.lon ? ", " + e.lon : ""}`])
+    : [["-", "No safety or wildlife incidents recorded", "-", "-", "-"]];
+  const incTable = wTable(["#", "Timestamp", "Event Type", "Details", "GPS Location"], incData);
+
+  const bodyXml = [
+    wPara(PROJECT_INFO.title, { size: 32, bold: true, color: "133A2A", after: 60 }),
+    wPara(PROJECT_INFO.subtitle, { size: 21, color: "1F5E43", after: 40 }),
+    PROJECT_INFO.organization ? wPara(`Project Info: ${PROJECT_INFO.organization}`, { size: 20, bold: true, color: "1B2A22", after: 30 }) : "",
+    wPara(`${PROJECT_INFO.extraInfo}  |  Generated: ${new Date().toLocaleString()}`, { size: 18, color: "52665B", after: 180 }),
+
+    wPara("1. Survey Summary", { size: 25, bold: true, color: "1F5E43", before: 120, after: 80 }),
+    summaryTable,
+
+    wPara("2. Tree Census Database", { size: 25, bold: true, color: "1F5E43", before: 220, after: 80 }),
+    treeTable,
+
+    wPara("3. Recent GPS Tracking Points (Latest 50)", { size: 25, bold: true, color: "1F5E43", before: 220, after: 80 }),
+    gpsTable,
+
+    wPara("4. Safety & Wildlife Incident Log", { size: 25, bold: true, color: "1F5E43", before: 220, after: 80 }),
+    incTable,
+
+    `<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr>`
+  ].join("");
+
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+
+  const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+  const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>${bodyXml}</w:body>
+</w:document>`;
+
+  const zipBytes = buildZipStore([
+    { name: "[Content_Types].xml", content: contentTypesXml },
+    { name: "_rels/.rels", content: relsXml },
+    { name: "word/_rels/document.xml.rels", content: docRelsXml },
+    { name: "word/document.xml", content: documentXml }
+  ]);
+
+  const blob = new Blob([zipBytes], {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `Smart_Forest_Rover_Report_${new Date().toISOString().slice(0, 10)}.doc`;
+  a.download = `Smart_Forest_Rover_Report_${new Date().toISOString().slice(0, 10)}.docx`;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 500);
 }
 
 function exportToCsv() {
@@ -712,6 +877,10 @@ document.getElementById("btnClearData").addEventListener("click", () => {
 document.getElementById("btnExportExcel").addEventListener("click", exportToExcel);
 document.getElementById("btnExportDoc").addEventListener("click", exportToWordDoc);
 document.getElementById("btnExportCsv").addEventListener("click", exportToCsv);
+
+// Sync custom subtitle from PROJECT_INFO
+const subEl = document.getElementById("portalSubtitle");
+if (subEl) subEl.textContent = PROJECT_INFO.subtitle + (PROJECT_INFO.organization ? " • " + PROJECT_INFO.organization : "");
 
 // Initialize on load
 document.getElementById("blynkServer").value = localStorage.getItem("sfr_blynk_srv") || "blr1.blynk.cloud";

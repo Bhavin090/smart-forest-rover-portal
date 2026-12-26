@@ -31,7 +31,7 @@
     <div class="brand">
       <div class="brand-badge">3-NODE ESP32 &bull; V8.3.3 / V7.3.3 / V6.4.3</div>
       <h1>Smart Forest Rover &mdash; Mission Control &amp; Data Portal</h1>
-      <p>Autonomous 3-Node ESP32 Forest Survey & Wildfire Alerting System (Gujarat) &bull;Students:Prince and Jay </p>
+      <p id="portalSubtitle">Autonomous 3-Node ESP32 Forest Survey, Tree Census &amp; Wildfire Alerting System</p>
     </div>
     <div class="header-actions">
       <span id="connBadge" class="pill offline"><span class="dot"></span>OFFLINE</span>
@@ -76,11 +76,11 @@
     <section class="glass panel export-dock">
       <div class="dock-info">
         <span class="dock-kicker">REPORTS &amp; EXPORTS</span>
-        <span class="dock-sub">Download live tracked data directly to Excel, editable Word, or CSV</span>
+        <span class="dock-sub">Download live tracked data directly to Excel (.xlsx), real Word (.docx), or CSV</span>
       </div>
       <div class="dock-btns">
         <button id="btnExportExcel" class="btn excel">Download Excel (.xlsx)</button>
-        <button id="btnExportDoc" class="btn word">Download Word Report (.doc)</button>
+        <button id="btnExportDoc" class="btn word">Download Word Report (.docx)</button>
         <button id="btnExportCsv" class="btn slate">CSV Backup</button>
         <button id="btnAddDemoRow" class="btn gold-outline">+ Add Test Tree</button>
       </div>
@@ -290,7 +290,7 @@
   </main>
 
   <footer class="footer">
-    Smart Forest Rover &bull; Government Secondary School, Rumkitalav (Ta. Nizar, Dist. Tapi) &bull; Add <code>?public=1</code> for read-only Exhibition Mode
+    <span id="portalFooter">Smart Forest Rover &bull; Autonomous 3-Node ESP32 System</span> &bull; Add <code>?public=1</code> for read-only Exhibition Mode
   </footer>
 
   <script src="app.js"></script>
