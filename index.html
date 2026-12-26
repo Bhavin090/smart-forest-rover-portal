@@ -33,6 +33,13 @@
       <h1>Smart Forest Rover &mdash; Mission Control &amp; Data Portal</h1>
       <p id="portalSubtitle">Autonomous 3-Node ESP32 Forest Survey, Tree Census &amp; Wildfire Alerting System</p>
     </div>
+    <nav class="primary-nav" aria-label="Main navigation">
+      <a href="#overview">Overview</a>
+      <a href="#tracking">Live Tracking</a>
+      <a href="#analytics">Analytics</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#records">Records</a>
+    </nav>
     <div class="header-actions">
       <span id="connBadge" class="pill offline"><span class="dot"></span>OFFLINE</span>
       <span id="fusionBadge" class="pill gold">9-DOF READY</span>
@@ -42,6 +49,14 @@
   </header>
 
   <main class="container">
+    <div class="dashboard-intro">
+      <div>
+        <span class="intro-kicker"><span class="live-indicator"></span> FIELD OPERATIONS / CONTROL CENTER</span>
+        <h2>Forest intelligence, <span>at a glance.</span></h2>
+        <p>Monitor rover telemetry, survey routes, tree census and field safety from one workspace.</p>
+      </div>
+      <div class="intro-meta"><span class="meta-label">FIRMWARE SUITE</span><strong> A 8.3.3 <i> / </i> B 7.3.3 <i> / </i> C 6.4.3</strong></div>
+    </div>
     <!-- BLYNK CONNECTION & MISSION CONTROL BAR -->
     <section class="glass panel control-deck" id="controlDeck">
       <div class="deck-row">
@@ -87,7 +102,7 @@
     </section>
 
     <!-- BENTO GRID: TELEMETRY KPIs + 360° ANIMATED SVG COMPASS -->
-    <section class="bento-grid">
+    <section class="bento-grid" id="overview">
       <div class="kpi-cluster">
         <div class="glass kpi-card accent-emerald">
           <span class="kpi-lbl">Total Trees (V0)</span>
@@ -154,7 +169,7 @@
     </section>
 
     <!-- SATELLITE & STREET GPS TRACKING MAP -->
-    <section class="glass panel">
+    <section class="glass panel" id="tracking">
       <div class="section-head">
         <div>
           <h2>Live Satellite &amp; Street GPS Tracking Map</h2>
@@ -176,7 +191,7 @@
     </section>
 
     <!-- LIVE CHART.JS ANALYTICS -->
-    <section class="charts-grid">
+    <section class="charts-grid" id="analytics">
       <div class="glass panel">
         <div class="section-head">
           <h2>Trunk Diameter Distribution (cm)</h2>
@@ -194,7 +209,7 @@
     </section>
 
     <!-- INTERACTIVE 3-NODE ESP32 ARCHITECTURE EXPLORER -->
-    <section class="glass panel">
+    <section class="glass panel" id="architecture">
       <div class="section-head">
         <div>
           <h2>Interactive 3-Node ESP32 UART Star Explorer</h2>
@@ -222,7 +237,7 @@
     </section>
 
     <!-- DATABASE LOGS TABS -->
-    <section class="glass panel">
+    <section class="glass panel" id="records">
       <div class="section-head">
         <div class="tabs">
           <button class="tab active" data-tab="trees">Tree Census (<span id="cntTrees">0</span>)</button>
