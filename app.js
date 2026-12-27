@@ -1,6 +1,6 @@
 // =========================================================================
-// SMART FOREST ROVER — MODERN MISSION CONTROL & DATA PORTAL (v4)
-// Preserves V8.3.3 / V7.3.3 / V6.4.3 Blynk Compatibility + Real OOXML .docx
+// SMART FOREST ROVER — MODERN MISSION CONTROL & DATA PORTAL (v5)
+// Direct V36-V39 Integration for Node A V9.0 / Node B V8.0 / Node C V7.0
 // =========================================================================
 
 // CUSTOMIZE YOUR EXHIBITION / REPORT INFO HERE (No school/guide names)
@@ -8,7 +8,7 @@ const PROJECT_INFO = {
   title: "Smart Forest Rover — Survey & Tracking Report",
   subtitle: "Autonomous 3-Node ESP32 Forest Survey, Tree Census & Wildfire Alerting System",
   organization: "Smart Forest Rover Project Team",
-  extraInfo: "Node A V8.3.3 | Node B V7.3.3 | Node C V6.4.3 (Direct UART Star)"
+  extraInfo: "Node A V9.0 | Node B V8.0 | Node C V7.0 (Direct UART Star + V36-V39)"
 };
 
 const STORAGE_KEY = "sfr_modern_portal_db_v4";
@@ -38,7 +38,17 @@ let exhibitionMode = new URLSearchParams(window.location.search).get("public") =
 
 const bypassState = { V30: 0, V31: 1, V32: 0, V33: 0, V34: 0 };
 const mapFilters = { trees: true, route: true, waypoints: true, coverage: true, incidents: true, accuracy: true };
-let liveTelemetry = { v0: 0, v1: 0, v2: 0, v4: 0, v5: "BOX 3x3m", v7: "", v8: 0, v9: "WAITING", v10: 214.5, v35: "NORMAL" };
+let liveTelemetry = {
+  v0: 0, v1: 0, v2: 0, v4: 0, v5: "BOX 3x3m", v7: "", v8: 0, v9: "WAITING", v10: 214.5, v35: "NORMAL",
+  v36: "", v37: "", v38: "", v39: ""
+};
+let hwNodeState = {
+  hasV36: false, aOn: false, bOn: false, cOn: false, crcB: 0, crcC: 0,
+  lastSeenA: null, lastSeenB: null, lastSeenC: null,
+  hasV37: false, hwAvgDiam: null, hwConf: "--", hwRej: 0, hwDup: 0,
+  hasV39: false, hwMode: "", hwGps: "--", hwImu: "--", hwMag: "--", hwUs: "--"
+};
+const seenHwFaultKeys = new Set();
 
 function todayISO() {
   return new Date().toISOString().slice(0, 10);
@@ -639,11 +649,119 @@ function inferIncidentNode(type, details) {
   return "Node A";
 }
 
+
+// =========================================================================
+// V9.0 HARDWARE TELEMETRY PARSERS (V36, V37, V38, V39)
+// =========================================================================
+function parseV36(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return false;
+  // Format from Node A V9.0: "A:ON B:ON C:ON | CRC:0/0"
+  const mA = s.match(/A:(ON|OFF)/i);
+  const mB = s.match(/B:(ON|OFF)/i);
+  const mC = s.match(/C:(ON|OFF)/i);
+  const mCrc = s.match(/CRC:(\d+)\/(\d+)/i);
+  if (!mA && !mB && !mC) return false;
+
+  const now = new Date();
+  hwNodeState.hasV36 = true;
+  if (mA) { hwNodeState.aOn = mA[1].toUpperCase() === "ON"; if (hwNodeState.aOn) hwNodeState.lastSeenA = now; }
+  if (mB) { hwNodeState.bOn = mB[1].toUpperCase() === "ON"; if (hwNodeState.bOn) hwNodeState.lastSeenB = now; }
+  if (mC) { hwNodeState.cOn = mC[1].toUpperCase() === "ON"; if (hwNodeState.cOn) hwNodeState.lastSeenC = now; }
+  if (mCrc) { hwNodeState.crcB = Number(mCrc[1]); hwNodeState.crcC = Number(mCrc[2]); }
+  return true;
+}
+
+function parseV37(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return false;
+  // Format from Node A V9.0: "Avg:14.2cm Conf:HIGH Rej:1 Dup:0"
+  const mAvg  = s.match(/Avg:([\d.]+)cm/i);
+  const mConf = s.match(/Conf:(HIGH|MED|LOW|--)/i);
+  const mRej  = s.match(/Rej:(\d+)/i);
+  const mDup  = s.match(/Dup:(\d+)/i);
+  if (!mAvg && !mConf && !mRej && !mDup) return false;
+
+  hwNodeState.hasV37 = true;
+  if (mAvg)  hwNodeState.hwAvgDiam = Number(mAvg[1]);
+  if (mConf) hwNodeState.hwConf = mConf[1].toUpperCase();
+  if (mRej)  hwNodeState.hwRej = Number(mRej[1]);
+  if (mDup)  hwNodeState.hwDup = Number(mDup[1]);
+  return true;
+}
+
+function parseV38AndMerge(raw, lat, lon) {
+  const s = String(raw || "").trim();
+  const badge = document.getElementById("v38RawBadge");
+  if (badge) {
+    badge.textContent = s ? `V38 HW FAULTS: ${s}` : "V38 HW FAULTS: NO FAULTS";
+    badge.className = "pill " + (!s || s.toUpperCase() === "NO FAULTS" ? "neutral" : "alert");
+  }
+  if (!s || s.toUpperCase() === "NO FAULTS") return false;
+
+  // Format from Node A V9.0: "124s C:OBS | 88s B:GPS_LOSS | 12s A:POWERON"
+  let added = false;
+  s.split("|").map(part => part.trim()).filter(Boolean).forEach(entry => {
+    const m = entry.match(/^(\d+)s\s+([ABC]):(.+)$/i);
+    if (!m) return;
+    const upSec = m[1];
+    const nodeChar = m[2].toUpperCase();
+    const code = m[3].trim();
+    const key = `${upSec}_${nodeChar}_${code}`;
+    if (seenHwFaultKeys.has(key)) return;
+    seenHwFaultKeys.add(key);
+
+    const nodeLabel = `Node ${nodeChar}`;
+    const alreadyInDb = db.incidents.some(e => e.hwKey === key);
+    if (!alreadyInDb) {
+      db.incidents.unshift({
+        hwKey: key,
+        surveyId: db.activeSurveyId,
+        node: nodeLabel,
+        timestamp: new Date().toLocaleString(),
+        type: code.includes("FIRE") ? "WILDFIRE ALERT" : `HW FAULT (${code})`,
+        details: `Reported by ${nodeLabel} at ${upSec}s uptime (V38 Ring Buffer)`,
+        lat: lat !== null && lat !== undefined ? lat : "",
+        lon: lon !== null && lon !== undefined ? lon : ""
+      });
+      added = true;
+    }
+  });
+  return added;
+}
+
+function parseV39(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return false;
+  // Format from Node A V9.0: "AUTO | G:12 I:OK M:OK U:OK"
+  const mMode = s.match(/^([A-Z0-9\-]+)\s*\|/i);
+  const mG = s.match(/G:([^\s]+)/i);
+  const mI = s.match(/I:([^\s]+)/i);
+  const mM = s.match(/M:([^\s]+)/i);
+  const mU = s.match(/U:([^\s]+)/i);
+  if (!mMode && !mG && !mI) return false;
+
+  hwNodeState.hasV39 = true;
+  if (mMode) hwNodeState.hwMode = mMode[1].toUpperCase();
+  if (mG)    hwNodeState.hwGps  = mG[1].toUpperCase();
+  if (mI)    hwNodeState.hwImu  = mI[1].toUpperCase();
+  if (mM)    hwNodeState.hwMag  = mM[1].toUpperCase();
+  if (mU)    hwNodeState.hwUs   = mU[1].toUpperCase();
+  return true;
+}
+
+function setConfidenceBadge(el, conf) {
+  if (!el) return;
+  const c = String(conf || "--").toUpperCase();
+  el.textContent = `CONF: ${c}`;
+  el.className = "conf-badge" + (c === "HIGH" ? " high" : (c === "MED" ? " med" : (c === "LOW" ? " low" : "")));
+}
+
 const NODE_SPEC = {
   A: {
-    title: "Node A (V8.3.3) — Dual-Core Central Hub & Cloud Gateway",
-    uart: "UART1 (GPIO 25/26 ↔ Node B) & UART2 (GPIO 32/33 ↔ Node C) • 115200 baud • 32-Byte Frame (0xAA 0x55 + CRC-16/CCITT-FALSE)",
-    summary: "Core 0 isolates Wi-Fi & Blynk delta sync (Zero-TMO). Core 1 bridges UART1/UART2 packets, counts forward trees via Dual-IR, sweeps the 7-angle servo trunk scanner, and refreshes the 16x4 I2C LCD.",
+    title: "Node A (V9.0) — Dual-Core Hub, Supervision, Tree Confidence & Blynk (V0–V39)",
+    uart: "500ms HB_A/B/C Heartbeats • UART1 (25/26 ↔ B) & UART2 (32/33 ↔ C) • 115200 baud • CRC-16 + BOOT_B/C Recovery",
+    summary: "Core 0 isolates Wi-Fi & change-only Blynk sync (V0–V39). Core 1 supervises 500ms heartbeats, maintains a 10-entry fault ring buffer, runs strict IR1→IR2 sequencing + 7-angle cluster-median trunk estimation with HIGH/MED/LOW confidence, and supports Safe Shutdown (X).",
     pins: [
       ["GPIO 25 / 26", "UART1 TX/RX ↔ Node B (115200 baud)"],
       ["GPIO 32 / 33", "UART2 TX/RX ↔ Node C (115200 baud)"],
@@ -655,9 +773,9 @@ const NODE_SPEC = {
     ]
   },
   B: {
-    title: "Node B (V7.3.3) — 50 Hz 9-DOF Sensor Fusion, Anti-Slip PID & Flame Brain",
+    title: "Node B (V8.0) — GPS Quality, Compass Cal Check, 50 Hz 9-DOF & Nav FSM",
     uart: "UART1 (GPIO 25 TX / 26 RX ↔ Node A) • 115200 baud • CRC-16 Verified (MOVE / FIRE / GPS_POS / NAV_STAT)",
-    summary: "Fuses MPU6050 Gyro/Accel + QMC5883L Compass at 50 Hz with >30% magnetic EMI guard ([GYRO]), runs 20 Hz Anti-Slip PID heading-hold (Kp=1.85, Ki=0.45, Kd=0.30), and monitors 3x digital flame sensors.",
+    summary: "Enforces HDOP <= 3.5 & 15 m/s GPS spike rejection, validates compass |B| baseline at boot, runs 50 Hz native MPU6050 tilt filtering + 9-DOF fusion, explicit Navigation FSM with 3s GPS-loss heading hold, and sends 500ms HB_B health packets.",
     pins: [
       ["GPIO 25 / 26", "UART1 TX/RX ↔ Node A (Direct UART Star)"],
       ["GPIO 16 / 17", "NEO-6M GPS Serial2 (9600 baud, HDOP <= 3.5)"],
@@ -667,9 +785,9 @@ const NODE_SPEC = {
     ]
   },
   C: {
-    title: "Node C (V6.4.3) — Safety Authority, 3-Stage Avoidance & 60 RPM Drive",
+    title: "Node C (V7.0) — Asymmetric Slew, Smooth Steer, 3-Stage Escape & Supervision",
     uart: "UART1 (GPIO 21 TX / 39 VN RX + 10kΩ pull-up ↔ Node A) • 115200 baud • 2-Stage No-TMO (1.0s soft / 3.5s latch)",
-    summary: "Core 0 runs 3x HC-SR04 Median-3 filtering. Core 1 enforces 3-stage obstacle escape (Backoff → Turn → Clear Forward), cliff IR & NC E-Stop safety, and steering-headroom mixing for 60 RPM RK-500TB motors.",
+    summary: "Core 0 runs Median-3 ultrasonic filtering. Core 1 adds asymmetric accel/decel slew (10/18), smooth steering transitions (12), rear-aware 3-stage obstacle escape, 2-stage command supervision (1.0s soft / 3.5s latch), and 500ms HB_C heartbeats.",
     pins: [
       ["GPIO 21 / 39 (VN)", "UART1 TX/RX ↔ Node A (10kΩ pull-up on GPIO 39)"],
       ["GPIO 22, 25, 26", "Left 60 RPM Motor Pair (EN_L, IN1_L, IN2_L)"],
@@ -685,7 +803,49 @@ const NODE_SPEC = {
 function updateThreeNodeMonitor() {
   const diag = String(liveTelemetry.v9 || "").toUpperCase();
   const active = isRoverOnline || isSimulating;
-  const seenText = lastSyncAt ? lastSyncAt.toLocaleTimeString() : "--";
+  const fallbackSeen = lastSyncAt ? lastSyncAt.toLocaleTimeString() : "--";
+
+  // Direct V36 live 3-node status (falls back cleanly when connected to older V8.3.3 firmware)
+  const aOnline = hwNodeState.hasV36 ? (active && hwNodeState.aOn) : active;
+  const bOnline = hwNodeState.hasV36 ? (active && hwNodeState.bOn) : active;
+  const cOnline = hwNodeState.hasV36 ? (active && hwNodeState.cOn) : active;
+
+  const seenA = hwNodeState.lastSeenA ? hwNodeState.lastSeenA.toLocaleTimeString() : fallbackSeen;
+  const seenB = hwNodeState.lastSeenB ? hwNodeState.lastSeenB.toLocaleTimeString() : fallbackSeen;
+  const seenC = hwNodeState.lastSeenC ? hwNodeState.lastSeenC.toLocaleTimeString() : fallbackSeen;
+
+  // Update UART Star header badge with live V36 CRC counts
+  const uBadge = document.getElementById("uartBusBadge");
+  if (uBadge) {
+    if (hwNodeState.hasV36 && active) {
+      uBadge.textContent = `V36 UART: A:${aOnline ? "ON" : "OFF"} B:${bOnline ? "ON" : "OFF"} C:${cOnline ? "ON" : "OFF"} | CRC:${hwNodeState.crcB}/${hwNodeState.crcC}`;
+      const anyDrop = !bOnline || !cOnline || hwNodeState.crcB > 0 || hwNodeState.crcC > 0;
+      uBadge.className = "pill " + (anyDrop ? "alert" : "online");
+    } else {
+      uBadge.textContent = "UART STAR: 115200 BAUD • CRC-16";
+      uBadge.className = "pill gold";
+    }
+  }
+
+  // Update top Sensor Health strip from V39
+  const sStrip = document.getElementById("sysSensorHealth");
+  if (sStrip) {
+    if (hwNodeState.hasV39 && active) {
+      sStrip.textContent = `G:${hwNodeState.hwGps} I:${hwNodeState.hwImu} M:${hwNodeState.hwMag} U:${hwNodeState.hwUs}`;
+    } else if (active) {
+      sStrip.textContent = `G:${liveTelemetry.v8} I:${diag.includes("IMU") ? "NO" : "OK"} M:${diag.includes("[GYRO]") ? "EMI" : "OK"} U:${bypassState.V32 ? "BYP" : "OK"}`;
+    } else {
+      sStrip.textContent = "G:-- I:-- M:-- U:--";
+    }
+  }
+
+  // Update Tree Confidence & Filter stats from V37
+  const confVal = hwNodeState.hasV37 ? hwNodeState.hwConf : (db.trees[0] && db.trees[0].confidence ? db.trees[0].confidence : "--");
+  setConfidenceBadge(document.getElementById("kTreeConfBadge"), confVal);
+  const fFoot = document.getElementById("kTreeFilterFoot");
+  if (fFoot) fFoot.textContent = `7-Angle Cluster Median (Rej: ${hwNodeState.hwRej} | Dup: ${hwNodeState.hwDup})`;
+  const anConf = document.getElementById("anConfBadge");
+  if (anConf) anConf.textContent = `V37: Conf ${confVal} | Rej: ${hwNodeState.hwRej} | Dup: ${hwNodeState.hwDup}`;
 
   const faultsA = db.incidents.filter(e => (e.node || inferIncidentNode(e.type, e.details)) === "Node A");
   const faultsB = db.incidents.filter(e => (e.node || inferIncidentNode(e.type, e.details)) === "Node B");
@@ -693,49 +853,60 @@ function updateThreeNodeMonitor() {
 
   // Node A Status
   const stA = document.getElementById("nAState");
-  stA.textContent = isSimulating ? "SIMULATING" : (isRoverOnline ? "ONLINE" : "OFFLINE");
-  stA.className = "pill mini-pill " + (active ? "online" : "offline");
-  document.getElementById("nALink").textContent = isSimulating ? "Local Demo Loop" : (lastApiLatencyMs ? `Blynk (${lastApiLatencyMs} ms)` : "Blynk Core 0");
-  document.getElementById("nASeen").textContent = seenText;
+  stA.textContent = isSimulating ? "SIMULATING" : (aOnline ? "ONLINE" : "OFFLINE");
+  stA.className = "pill mini-pill " + (aOnline ? "online" : "offline");
+  document.getElementById("nALink").textContent = isSimulating ? "Local Demo Loop" : (lastApiLatencyMs ? `Blynk Core 0 (${lastApiLatencyMs} ms)` : "Blynk Core 0");
+  document.getElementById("nASeen").textContent = seenA;
   document.getElementById("nASensors").innerHTML = [
-    `<span class="sp-pill ${active ? "" : "dim"}">Wi-Fi / Core 0</span>`,
-    `<span class="sp-pill ${active ? "" : "dim"}">Dual-IR (${liveTelemetry.v0})</span>`,
-    `<span class="sp-pill ${active ? "" : "dim"}">7-Angle Servo</span>`,
-    `<span class="sp-pill ${liveTelemetry.v4 === 1 ? "warn" : (active ? "" : "dim")}">PIR: ${liveTelemetry.v4 === 1 ? "MOTION" : "OK"}</span>`,
-    `<span class="sp-pill ${active ? "" : "dim"}">16x4 LCD</span>`
+    `<span class="sp-pill ${aOnline ? "" : "dim"}">Wi-Fi / Core 0</span>`,
+    `<span class="sp-pill ${aOnline ? "" : "dim"}">Dual-IR (${liveTelemetry.v0})</span>`,
+    `<span class="sp-pill ${aOnline ? "" : "dim"}">Conf: ${confVal}</span>`,
+    `<span class="sp-pill ${liveTelemetry.v4 === 1 ? "warn" : (aOnline ? "" : "dim")}">PIR: ${liveTelemetry.v4 === 1 ? "MOTION" : "OK"}</span>`,
+    `<span class="sp-pill ${aOnline ? "" : "dim"}">16x4 LCD</span>`
   ].join("");
 
-  // Node B Status
-  const bFault = diag.includes("FIRE") || diag.includes("IMU") || diag.includes("TILT") || diag.includes("COMP");
-  const bWarn = diag.includes("[GYRO]") || diag.includes("WAITGPS") || (active && liveTelemetry.v8 < 4);
+  // Node B Status (Uses live V36 + V39 when available)
+  const imuBad = hwNodeState.hasV39 ? (hwNodeState.hwImu === "NO") : diag.includes("IMU");
+  const magEmi = hwNodeState.hasV39 ? (hwNodeState.hwMag === "EMI") : diag.includes("[GYRO]");
+  const magBad = hwNodeState.hasV39 ? (hwNodeState.hwMag === "NO") : diag.includes("COMPASS");
+  const gpsOkB = hwNodeState.hasV39 ? (hwNodeState.hwGps !== "NO" && hwNodeState.hwGps !== "--") : (liveTelemetry.v8 >= 4);
+  const bFault = diag.includes("FIRE") || imuBad || magBad || diag.includes("TILT") || diag.includes("MAG CAL");
+  const bWarn  = magEmi || diag.includes("GPS LOSS") || diag.includes("WAIT GPS") || (bOnline && !gpsOkB);
+
   const stB = document.getElementById("nBState");
-  stB.textContent = !active ? "OFFLINE" : (bFault ? "FAULT" : (bWarn ? "DEGRADED" : "HEALTHY"));
-  stB.className = "pill mini-pill " + (!active ? "offline" : (bFault ? "offline" : (bWarn ? "alert" : "online")));
-  document.getElementById("nBLink").textContent = active ? "UART1 OK (115.2k)" : "UART1 Idle";
-  document.getElementById("nBSeen").textContent = seenText;
+  stB.textContent = !bOnline ? "OFFLINE" : (bFault ? "FAULT" : (bWarn ? "DEGRADED" : "HEALTHY"));
+  stB.className = "pill mini-pill " + (!bOnline ? "offline" : (bFault ? "offline" : (bWarn ? "alert" : "online")));
+  document.getElementById("nBLink").textContent = bOnline
+    ? `UART1 OK${hwNodeState.hasV36 ? ` (CRC:${hwNodeState.crcB})` : ""}`
+    : (active ? "UART1 LOST!" : "UART1 Idle");
+  document.getElementById("nBSeen").textContent = seenB;
   document.getElementById("nBSensors").innerHTML = [
-    `<span class="sp-pill ${!active ? "dim" : (liveTelemetry.v8 >= 4 ? "" : "warn")}">GPS: ${liveTelemetry.v8} Sats</span>`,
-    `<span class="sp-pill ${!active ? "dim" : (diag.includes("IMU") ? "bad" : "")}">MPU6050</span>`,
-    `<span class="sp-pill ${!active ? "dim" : (diag.includes("[GYRO]") ? "warn" : "")}">QMC5883L</span>`,
-    `<span class="sp-pill ${!active ? "dim" : (diag.includes("FIRE") ? "bad" : (bypassState.V33 ? "warn" : ""))}">Flame: ${diag.includes("FIRE") ? "ALERT" : (bypassState.V33 ? "BYP" : "SAFE")}</span>`
+    `<span class="sp-pill ${!bOnline ? "dim" : (gpsOkB ? "" : "warn")}">GPS: ${hwNodeState.hasV39 ? hwNodeState.hwGps : liveTelemetry.v8}</span>`,
+    `<span class="sp-pill ${!bOnline ? "dim" : (imuBad ? "bad" : "")}">MPU6050: ${hwNodeState.hasV39 ? hwNodeState.hwImu : (imuBad ? "NO" : "OK")}</span>`,
+    `<span class="sp-pill ${!bOnline ? "dim" : (magBad ? "bad" : (magEmi ? "warn" : ""))}">QMC5883L: ${hwNodeState.hasV39 ? hwNodeState.hwMag : (magEmi ? "EMI" : "OK")}</span>`,
+    `<span class="sp-pill ${!bOnline ? "dim" : (diag.includes("FIRE") ? "bad" : (bypassState.V33 ? "warn" : ""))}">Flame: ${diag.includes("FIRE") ? "ALERT" : (bypassState.V33 ? "BYP" : "SAFE")}</span>`
   ].join("");
 
-  // Node C Status
-  const cFault = diag.includes("TMO") || diag.includes("ESTP") || diag.includes("CLF") || diag.includes("US-1") || diag.includes("OBS");
+  // Node C Status (Uses live V36 + V39 when available)
+  const usErr  = hwNodeState.hasV39 ? (hwNodeState.hwUs === "ERR") : (diag.includes("US-1") || diag.includes("OBS"));
+  const usByp  = hwNodeState.hasV39 ? (hwNodeState.hwUs === "BYP") : Boolean(bypassState.V32);
+  const cFault = diag.includes("TMO") || diag.includes("ESTP") || diag.includes("CLF") || diag.includes("US-1") || diag.includes("OBS") || usErr;
   const cBypass = bypassState.V30 || bypassState.V31 || bypassState.V32 || bypassState.V34;
+
   const stC = document.getElementById("nCState");
-  stC.textContent = !active ? "OFFLINE" : (cFault ? "LATCHED" : (cBypass ? "LAB BYPASS" : "HEALTHY"));
-  stC.className = "pill mini-pill " + (!active ? "offline" : (cFault ? "offline" : (cBypass ? "gold" : "online")));
-  document.getElementById("nCLink").textContent = !active ? "UART2 Idle" : (diag.includes("TMO") ? "UART2 TMO!" : "UART2 OK (CRC-16)");
-  document.getElementById("nCSeen").textContent = seenText;
+  stC.textContent = !cOnline ? "OFFLINE" : (cFault ? "LATCHED" : (cBypass ? "LAB BYPASS" : "HEALTHY"));
+  stC.className = "pill mini-pill " + (!cOnline ? "offline" : (cFault ? "offline" : (cBypass ? "gold" : "online")));
+  document.getElementById("nCLink").textContent = !cOnline
+    ? (active ? "UART2 LOST!" : "UART2 Idle")
+    : (diag.includes("TMO") ? "UART2 TMO!" : `UART2 OK${hwNodeState.hasV36 ? ` (CRC:${hwNodeState.crcC})` : ""}`);
+  document.getElementById("nCSeen").textContent = seenC;
   document.getElementById("nCSensors").innerHTML = [
-    `<span class="sp-pill ${!active ? "dim" : (currentAutoState ? "" : "dim")}">60 RPM Drive</span>`,
-    `<span class="sp-pill ${!active ? "dim" : (diag.includes("US-1") || diag.includes("OBS") ? "bad" : (bypassState.V32 ? "warn" : ""))}">3x US Med-3</span>`,
-    `<span class="sp-pill ${!active ? "dim" : (diag.includes("CLF") ? "bad" : (bypassState.V31 ? "warn" : ""))}">Cliff IR: ${bypassState.V31 ? "BYP" : "ON"}</span>`,
-    `<span class="sp-pill ${!active ? "dim" : (diag.includes("ESTP") ? "bad" : "")}">NC E-Stop</span>`
+    `<span class="sp-pill ${!cOnline ? "dim" : (currentAutoState ? "" : "dim")}">60 RPM Slew</span>`,
+    `<span class="sp-pill ${!cOnline ? "dim" : (usErr ? "bad" : (usByp ? "warn" : ""))}">3x US: ${hwNodeState.hasV39 ? hwNodeState.hwUs : (usByp ? "BYP" : "OK")}</span>`,
+    `<span class="sp-pill ${!cOnline ? "dim" : (diag.includes("CLF") ? "bad" : (bypassState.V31 ? "warn" : ""))}">Cliff IR: ${bypassState.V31 ? "BYP" : "ON"}</span>`,
+    `<span class="sp-pill ${!cOnline ? "dim" : (diag.includes("ESTP") ? "bad" : (bypassState.V34 ? "warn" : ""))}">NC E-Stop</span>`
   ].join("");
 
-  // Fault Counts
   const setFC = (id, cnt) => {
     const el = document.getElementById(id);
     el.textContent = `${cnt} Event${cnt === 1 ? "" : "s"}`;
@@ -810,7 +981,7 @@ async function pollBlynk() {
   try {
     const [onlineRes, pinsRes] = await Promise.all([
       fetch(`${base}/isHardwareConnected?token=${encodeURIComponent(token)}`),
-      fetch(`${base}/get?token=${encodeURIComponent(token)}&V0&V1&V2&V4&V5&V7&V8&V9&V10&V14&V30&V31&V32&V33&V34&V35`)
+      fetch(`${base}/get?token=${encodeURIComponent(token)}&V0&V1&V2&V4&V5&V7&V8&V9&V10&V14&V30&V31&V32&V33&V34&V35&V36&V37&V38&V39`)
     ]);
     if (!pinsRes.ok) throw new Error("HTTP " + pinsRes.status);
 
@@ -834,9 +1005,16 @@ async function pollBlynk() {
     const v9 = String(d.V9 || "READY");
     const v10 = Number(d.V10 || 0);
     const v35 = String(d.V35 || "NORMAL SAFETY");
+    const v36 = String(d.V36 || "");
+    const v37 = String(d.V37 || "");
+    const v38 = String(d.V38 || "");
+    const v39 = String(d.V39 || "");
     currentAutoState = Number(d.V14 || 0);
 
-    liveTelemetry = { v0, v1, v2, v4, v5, v7, v8, v9, v10, v35 };
+    liveTelemetry = { v0, v1, v2, v4, v5, v7, v8, v9, v10, v35, v36, v37, v38, v39 };
+    parseV36(v36);
+    parseV37(v37);
+    parseV39(v39);
     ["V30", "V31", "V32", "V33", "V34"].forEach(p => { if (d[p] !== undefined) bypassState[p] = Number(d[p]) ? 1 : 0; });
     updateBypassChips();
 
@@ -848,7 +1026,7 @@ async function pollBlynk() {
     document.getElementById("kRoute").textContent = `Route: ${v5}`;
     document.getElementById("kDiagExtra").textContent = `Safety: ${v35} | Core 0 Blynk Isolated • Zero-TMO`;
     document.getElementById("gpsCoordText").textContent = v7 || "Waiting for GPS fix...";
-    document.getElementById("sysMode").textContent = v9.includes("FAULT") || v9.includes("FIRE") ? "FAULT" : (currentAutoState ? "AUTO" : (bypassState.V30 ? "MANUAL" : "READY"));
+    document.getElementById("sysMode").textContent = hwNodeState.hasV39 ? hwNodeState.hwMode : (v9.includes("FAULT") || v9.includes("FIRE") ? "FAULT" : (currentAutoState ? "AUTO" : (bypassState.V30 ? "MANUAL" : "READY")));
     setCompass(v10);
 
     const fBadge = document.getElementById("fusionBadge");
@@ -881,11 +1059,17 @@ async function pollBlynk() {
       }
     }
 
-    // Auto-log newly verified tree
+    // Merge V38 centralized hardware fault ring buffer into per-node fault log
+    if (parseV38AndMerge(v38, lat, lon)) {
+      saveDB();
+    }
+
+    // Auto-log newly verified tree with V37 confidence status
     if (lastTreeCount >= 0 && v0 > lastTreeCount) {
       db.trees.unshift({
         surveyId: db.activeSurveyId, date: todayISO(), timestamp: new Date().toLocaleString(),
         treeNo: v0, diameterCm: Number(v2.toFixed(2)),
+        confidence: hwNodeState.hasV37 ? hwNodeState.hwConf : "HIGH",
         lat: lat !== null ? lat : DEFAULT_CENTER[0], lon: lon !== null ? lon : DEFAULT_CENTER[1], status: v9
       });
       saveDB();
@@ -999,11 +1183,25 @@ function toggleSimulation() {
     lastApiLatencyMs = 28 + (simStep % 15);
 
     const status = (simStep % 4 === 3) ? "TURN 90 [9DOF]" : `GPS WP ${(simStep % 4) + 1}/4 [9DOF]`;
+    const simConf = (simStep % 4 === 0) ? "HIGH" : "MED";
+    const simV36 = "A:ON B:ON C:ON | CRC:0/0";
+    const simV37 = `Avg:${(liveTelemetry.v2 || 15.4).toFixed(1)}cm Conf:${simConf} Rej:1 Dup:0`;
+    const simV38 = simStep >= 8 ? "42s C:OBS | 24s A:PIR" : (simStep >= 5 ? "24s A:PIR" : "NO FAULTS");
+    const simV39 = `AUTO | G:${sats} I:OK M:${simStep === 6 ? "EMI" : "OK"} U:OK`;
     liveTelemetry = {
       v0: db.trees.length, v1: filterBySurvey(db.trees).length, v2: liveTelemetry.v2,
       v4: simStep === 5 ? 1 : 0, v5: `SERPENTINE ${boxSizeMeters}x${boxSizeMeters}m (4 WPs)`,
-      v7: `${lat}, ${lon}`, v8: sats, v9: status, v10: hdg, v35: "SIMULATION DEMO"
+      v7: `${lat}, ${lon}`, v8: sats, v9: status, v10: hdg, v35: "SIMULATION DEMO",
+      v36: simV36, v37: simV37, v38: simV38, v39: simV39
     };
+    parseV36(simV36);
+    parseV37(simV37);
+    parseV39(simV39);
+    const v38b = document.getElementById("v38RawBadge");
+    if (v38b) {
+      v38b.textContent = `V38 HW FAULTS: ${simV38}`;
+      v38b.className = "pill " + (simV38 === "NO FAULTS" ? "neutral" : "alert");
+    }
 
     document.getElementById("connBadge").innerHTML = `<span class="dot"></span>SIMULATING`;
     document.getElementById("connBadge").className = "pill online";
@@ -1023,7 +1221,7 @@ function toggleSimulation() {
     if (simStep % 2 === 0) {
       const diam = Number((10.5 + Math.random() * 16.5).toFixed(1));
       const treeNo = db.trees.length + 1;
-      db.trees.unshift({ surveyId: db.activeSurveyId, date: todayISO(), timestamp: ts, treeNo, diameterCm: diam, lat, lon, status });
+      db.trees.unshift({ surveyId: db.activeSurveyId, date: todayISO(), timestamp: ts, treeNo, diameterCm: diam, confidence: simConf, lat, lon, status });
       liveTelemetry.v0 = db.trees.length;
       liveTelemetry.v1 = filterBySurvey(db.trees).length;
       liveTelemetry.v2 = diam;
@@ -1082,7 +1280,10 @@ function exportToExcel() {
     { Field: "Survey Coverage (%)", Value: `${cov.pct}% (${cov.visitedCount}/${cov.totalCount} cells)` },
     { Field: "Rover Distance Traveled (m)", Value: distM },
     { Field: "Operating Time (mm:ss)", Value: formatOpTime(opSeconds) },
-    { Field: "Safety & PIR Events", Value: incidents.length }
+    { Field: "Safety & PIR Events", Value: incidents.length },
+    { Field: "3-Node UART Status (V36)", Value: liveTelemetry.v36 || "N/A" },
+    { Field: "Tree Confidence Stats (V37)", Value: liveTelemetry.v37 || "N/A" },
+    { Field: "Sensor Health (V39)", Value: liveTelemetry.v39 || "N/A" }
   ]), "Summary");
 
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
@@ -1095,7 +1296,7 @@ function exportToExcel() {
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(
     trees.length ? trees.map((t, i) => ({
       "Sr No": i + 1, "Survey": surveyNameById(t.surveyId), "Timestamp": t.timestamp, "Tree Number": t.treeNo,
-      "Trunk Diameter (cm)": t.diameterCm, "Latitude": t.lat, "Longitude": t.lon, "Status": t.status
+      "Trunk Diameter (cm)": t.diameterCm, "Confidence": t.confidence || "HIGH", "Latitude": t.lat, "Longitude": t.lon, "Status": t.status
     })) : [{ Note: "No tree records logged yet" }]
   ), "Tree_Census");
 
@@ -1219,9 +1420,9 @@ function exportToWordDoc() {
   );
 
   const treeData = trees.length
-    ? trees.map((t, i) => [String(i + 1), surveyNameById(t.surveyId), t.timestamp, `#${t.treeNo}`, `${t.diameterCm} cm`, `${t.lat}, ${t.lon}`, t.status])
-    : [["-", "-", "No tree records logged yet", "-", "-", "-", "-"]];
-  const treeTable = wTable(["#", "Survey", "Timestamp", "Tree No.", "Diameter", "GPS Coords", "Status"], treeData);
+    ? trees.map((t, i) => [String(i + 1), surveyNameById(t.surveyId), t.timestamp, `#${t.treeNo}`, `${t.diameterCm} cm`, t.confidence || "HIGH", `${t.lat}, ${t.lon}`, t.status])
+    : [["-", "-", "No tree records logged yet", "-", "-", "-", "-", "-"]];
+  const treeTable = wTable(["#", "Survey", "Timestamp", "Tree No.", "Diameter", "Conf", "GPS Coords", "Status"], treeData);
 
   const incData = incidents.length
     ? incidents.map((e, i) => [String(i + 1), e.node || inferIncidentNode(e.type, e.details), e.timestamp, e.type, e.details])
@@ -1263,8 +1464,8 @@ function exportToWordDoc() {
 
 function exportToCsv() {
   const trees = filterBySurvey(db.trees);
-  const header = "SrNo,Survey,Timestamp,TreeNo,DiameterCm,Latitude,Longitude,Status";
-  const rows = trees.map((t, i) => [i + 1, `"${surveyNameById(t.surveyId)}"`, `"${t.timestamp}"`, t.treeNo, t.diameterCm, t.lat, t.lon, `"${t.status}"`].join(","));
+  const header = "SrNo,Survey,Timestamp,TreeNo,DiameterCm,Confidence,Latitude,Longitude,Status";
+  const rows = trees.map((t, i) => [i + 1, `"${surveyNameById(t.surveyId)}"`, `"${t.timestamp}"`, t.treeNo, t.diameterCm, `"${t.confidence || "HIGH"}"`, t.lat, t.lon, `"${t.status}"`].join(","));
   const blob = new Blob([[header, ...rows].join("\n")], { type: "text/csv;charset=utf-8;" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -1304,11 +1505,12 @@ function renderTables() {
           <td>${t.timestamp}</td>
           <td><strong>#${t.treeNo}</strong></td>
           <td>${t.diameterCm} cm</td>
+          <td><span class="conf-badge ${(t.confidence || "high").toLowerCase()}">${t.confidence || "HIGH"}</span></td>
           <td class="mono">${t.lat}</td>
           <td class="mono">${t.lon}</td>
           <td>${t.status}</td>
         </tr>`).join("")
-    : `<tr><td colspan="8" class="muted">No tree records yet. Connect Blynk, click "Simulate Live Patrol", or "+ Test Tree".</td></tr>`;
+    : `<tr><td colspan="9" class="muted">No tree records yet. Connect Blynk, click "Simulate Live Patrol", or "+ Test Tree".</td></tr>`;
 
   document.querySelectorAll("#treeTableBody tr.clickable").forEach(tr => {
     tr.addEventListener("click", () => {
@@ -1487,7 +1689,9 @@ document.getElementById("btnAddDemoRow").addEventListener("click", () => {
   liveTelemetry.v9 = "GPS WP 1/4 [9DOF]";
   liveTelemetry.v10 = hdg;
 
-  db.trees.unshift({ surveyId: db.activeSurveyId, date: todayISO(), timestamp: ts, treeNo, diameterCm: diam, lat, lon, status: liveTelemetry.v9 });
+  const demoConf = diam > 12 ? "HIGH" : "MED";
+  hwNodeState.hwConf = demoConf;
+  db.trees.unshift({ surveyId: db.activeSurveyId, date: todayISO(), timestamp: ts, treeNo, diameterCm: diam, confidence: demoConf, lat, lon, status: liveTelemetry.v9 });
   db.gpsTrack.push({ surveyId: db.activeSurveyId, timestamp: ts, lat, lon, sats: 15, headingDeg: hdg, status: liveTelemetry.v9 });
 
   document.getElementById("kTotal").textContent = db.trees.length;

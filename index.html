@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Smart Forest Rover — Mission Control &amp; Data Portal v4</title>
+  <title>Smart Forest Rover — Mission Control &amp; Data Portal v5 (V9.0)</title>
 
   <!-- Google Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -29,7 +29,7 @@
   <!-- STICKY TOP MISSION HEADER -->
   <header class="glass topbar">
     <div class="brand">
-      <div class="brand-badge">3-NODE ESP32 &bull; DIRECT UART STAR &bull; V8.3.3 / V7.3.3 / V6.4.3</div>
+      <div class="brand-badge">3-NODE ESP32 &bull; DIRECT UART STAR &bull; V9.0 / V8.0 / V7.0</div>
       <h1>Smart Forest Rover &mdash; Mission Control</h1>
       <p id="portalSubtitle">Autonomous 3-Node ESP32 Forest Survey, Tree Census &amp; Wildfire Alerting System</p>
     </div>
@@ -61,8 +61,12 @@
       </div>
       <div class="status-strip glass">
         <div class="st-item">
-          <span class="st-lbl">MODE</span>
+          <span class="st-lbl">MODE (V39)</span>
           <strong id="sysMode" class="mono">STANDBY</strong>
+        </div>
+        <div class="st-item">
+          <span class="st-lbl">SENSORS (V39)</span>
+          <strong id="sysSensorHealth" class="mono">G:-- I:-- M:-- U:--</strong>
         </div>
         <div class="st-item">
           <span class="st-lbl">API PING</span>
@@ -137,7 +141,7 @@
         <div class="glass kpi-card accent-emerald expandable" tabindex="0" role="button" aria-expanded="false">
           <div class="kpi-top"><span class="kpi-lbl">Total Trees (V0)</span><span class="exp-icon">&#9662;</span></div>
           <strong class="kpi-val mono" id="kTotal">0</strong>
-          <span class="kpi-foot">Dual-IR Verified</span>
+          <span class="kpi-foot">Dual-IR Verified &bull; <span id="kTreeConfBadge" class="conf-badge">CONF: --</span></span>
           <div class="kpi-extra" id="kTotalExtra">Tap to view size tier breakdown</div>
         </div>
 
@@ -153,7 +157,7 @@
         <div class="glass kpi-card accent-gold expandable" tabindex="0" role="button" aria-expanded="false">
           <div class="kpi-top"><span class="kpi-lbl">Trunk Diameter (V2)</span><span class="exp-icon">&#9662;</span></div>
           <strong class="kpi-val mono" id="kDiam">0.0 cm</strong>
-          <span class="kpi-foot">7-Angle Servo Scan</span>
+          <span class="kpi-foot" id="kTreeFilterFoot">7-Angle Cluster Median (Rej: 0 | Dup: 0)</span>
           <div class="kpi-extra" id="kDiamExtra">Min: -- | Avg: -- | Max: --</div>
         </div>
 
@@ -291,6 +295,7 @@
           <span class="pill gold" id="avgDiamBadge">Avg Diameter: 0.0 cm</span>
           <span class="pill online" id="anCovBadge">Coverage: 0%</span>
           <span class="pill neutral" id="anDistBadge">Distance: 0.0 m</span>
+          <span class="pill gold" id="anConfBadge">V37: Conf -- | Rej: 0 | Dup: 0</span>
         </div>
       </div>
 
@@ -342,7 +347,7 @@
           <h2>Three-Node Live Monitoring &amp; Direct UART Star Diagnostics</h2>
           <p class="hint">Live health, communication status, last-seen timestamps, firmware, sensor readiness, and per-node fault history.</p>
         </div>
-        <span class="pill gold" id="uartBusBadge">UART STAR: 115200 BAUD &bull; CRC-16</span>
+        <div class="node-head-badges"><span class="pill gold" id="uartBusBadge">V36 UART: A:-- B:-- C:-- | CRC: 0/0</span><span class="pill neutral" id="v38RawBadge">V38 HW FAULTS: NO FAULTS</span></div>
       </div>
 
       <!-- 3 Separate Live Node Status Cards -->
@@ -350,7 +355,7 @@
         <!-- NODE A -->
         <div class="node-live-card active" data-node="A" id="nodeCardA" role="button" tabindex="0">
           <div class="nl-top">
-            <span class="node-tag">NODE A &bull; V8.3.3</span>
+            <span class="node-tag">NODE A &bull; V9.0</span>
             <span class="pill offline mini-pill" id="nAState">OFFLINE</span>
           </div>
           <h3>Central Hub &amp; Cloud Gateway</h3>
@@ -368,7 +373,7 @@
         <!-- NODE B -->
         <div class="node-live-card" data-node="B" id="nodeCardB" role="button" tabindex="0">
           <div class="nl-top">
-            <span class="node-tag">NODE B &bull; V7.3.3</span>
+            <span class="node-tag">NODE B &bull; V8.0</span>
             <span class="pill offline mini-pill" id="nBState">OFFLINE</span>
           </div>
           <h3>Navigation, 9-DOF &amp; Flame Brain</h3>
@@ -386,7 +391,7 @@
         <!-- NODE C -->
         <div class="node-live-card" data-node="C" id="nodeCardC" role="button" tabindex="0">
           <div class="nl-top">
-            <span class="node-tag">NODE C &bull; V6.4.3</span>
+            <span class="node-tag">NODE C &bull; V7.0</span>
             <span class="pill offline mini-pill" id="nCState">OFFLINE</span>
           </div>
           <h3>Safety Authority &amp; 60 RPM Drive</h3>
@@ -437,6 +442,7 @@
                 <th>Timestamp</th>
                 <th>Tree No.</th>
                 <th>Diameter (cm)</th>
+                <th>Confidence</th>
                 <th>Latitude</th>
                 <th>Longitude</th>
                 <th>Status / Mode</th>
